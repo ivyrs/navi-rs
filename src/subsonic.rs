@@ -1,0 +1,532 @@
+//! A small client for the Subsonic API as served by Navidrome.
+//!
+//! Only the endpoints the bot needs are implemented. Every request authenticates
+//! with the salted-token scheme (`t = md5(password + salt)`), so the password
+//! itself never goes over the wire.
+
+use std::fmt;
+
+use anyhow::{Context as _, Result, anyhow, bail};
+use rand::distr::{Alphanumeric, SampleString};
+use reqwest::Url;
+use serde::{Deserialize, de::DeserializeOwned};
+use serde_json::Value;
+
+pub const API_VERSION: &str = "1.16.1";
+pub const CLIENT_NAME: &str = "navi-rs";
+
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Song {
+    pub id: String,
+    #[serde(default)]
+    pub title: String,
+    pub artist: Option<String>,
+    pub album: Option<String>,
+    pub album_id: Option<String>,
+    pub artist_id: Option<String>,
+    /// Every credited artist (OpenSubsonic; Navidrome fills this in).
+    #[serde(default)]
+    pub artists: Vec<ArtistRef>,
+    /// Length in seconds.
+    pub duration: Option<u64>,
+    pub cover_art: Option<String>,
+    pub track: Option<u32>,
+    pub year: Option<i32>,
+}
+
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+pub struct ArtistRef {
+    pub id: String,
+    #[serde(default)]
+    pub name: String,
+}
+
+impl Song {
+    /// Whether `artist_id` is credited on this song.
+    pub fn is_by(&self, artist_id: &str) -> bool {
+        self.artist_id.as_deref() == Some(artist_id)
+            || self.artists.iter().any(|a| a.id == artist_id)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Album {
+    pub id: String,
+    #[serde(default)]
+    pub name: String,
+    pub artist: Option<String>,
+    pub year: Option<i32>,
+    pub song_count: Option<u32>,
+    pub duration: Option<u64>,
+    pub cover_art: Option<String>,
+    #[serde(default)]
+    pub song: Vec<Song>,
+}
+
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Artist {
+    pub id: String,
+    #[serde(default)]
+    pub name: String,
+    pub album_count: Option<u32>,
+    #[serde(default)]
+    pub album: Vec<Album>,
+}
+
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Playlist {
+    pub id: String,
+    #[serde(default)]
+    pub name: String,
+    pub owner: Option<String>,
+    pub song_count: Option<u32>,
+    pub duration: Option<u64>,
+    #[serde(default)]
+    pub entry: Vec<Song>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+pub struct SearchResult {
+    #[serde(default)]
+    pub artist: Vec<Artist>,
+    #[serde(default)]
+    pub album: Vec<Album>,
+    #[serde(default)]
+    pub song: Vec<Song>,
+}
+
+#[derive(Deserialize)]
+struct PlaylistList {
+    #[serde(default)]
+    playlist: Vec<Playlist>,
+}
+
+#[derive(Deserialize)]
+struct SongList {
+    #[serde(default)]
+    song: Vec<Song>,
+}
+
+/// An error reported by the server inside a `status: "failed"` response.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ApiError {
+    pub code: i64,
+    pub message: String,
+}
+
+impl fmt::Display for ApiError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "Navidrome error {}: {}", self.code, self.message)
+    }
+}
+
+impl std::error::Error for ApiError {}
+
+/// How Navidrome should encode streams for the bot.
+#[derive(Debug, Clone, Default)]
+pub struct StreamOptions {
+    /// `format` parameter: e.g. `mp3`, `opus`, or `raw` for the original file.
+    pub format: Option<String>,
+    /// `maxBitRate` parameter in kbps.
+    pub max_bitrate: Option<u32>,
+}
+
+#[derive(Clone)]
+pub struct Subsonic {
+    http: reqwest::Client,
+    rest: Url,
+    user: String,
+    password: String,
+    stream: StreamOptions,
+}
+
+impl fmt::Debug for Subsonic {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Subsonic")
+            .field("rest", &self.rest.as_str())
+            .field("user", &self.user)
+            .finish_non_exhaustive()
+    }
+}
+
+/// `md5(password + salt)` as lowercase hex, per the Subsonic auth spec.
+pub fn auth_token(password: &str, salt: &str) -> String {
+    format!("{:x}", md5::compute(format!("{password}{salt}")))
+}
+
+/// Normalises a server address to its `/rest/` endpoint base. Accepts the
+/// address with or without a trailing slash or `/rest`, and with a subpath.
+pub fn rest_base(server: &str) -> Result<Url> {
+    let mut url = Url::parse(server.trim()).context("NAVIDROME_URL is not a valid URL")?;
+    if url.cannot_be_a_base() || !matches!(url.scheme(), "http" | "https") {
+        bail!("NAVIDROME_URL must be an http(s) URL, got `{server}`");
+    }
+    let path = url.path().trim_end_matches('/');
+    let path = path.strip_suffix("/rest").unwrap_or(path).to_owned();
+    url.set_path(&format!("{path}/rest/"));
+    url.set_query(None);
+    url.set_fragment(None);
+    Ok(url)
+}
+
+/// Unwraps a `subsonic-response` envelope and deserialises the payload under
+/// `key`. A missing key is treated as an empty object, which is how Navidrome
+/// answers searches with no hits.
+pub fn parse_response<T: DeserializeOwned>(body: Value, key: &str) -> Result<T> {
+    let mut response = check_response(body)?;
+    let payload = response
+        .get_mut(key)
+        .map(Value::take)
+        .unwrap_or_else(|| Value::Object(Default::default()));
+    serde_json::from_value(payload)
+        .with_context(|| format!("unexpected `{key}` payload from Navidrome"))
+}
+
+fn check_response(mut body: Value) -> Result<Value> {
+    let response = body
+        .get_mut("subsonic-response")
+        .map(Value::take)
+        .context("response is missing `subsonic-response`")?;
+    if response.get("status").and_then(Value::as_str) == Some("ok") {
+        return Ok(response);
+    }
+    let error = response.get("error");
+    Err(ApiError {
+        code: error
+            .and_then(|e| e.get("code"))
+            .and_then(Value::as_i64)
+            .unwrap_or(0),
+        message: error
+            .and_then(|e| e.get("message"))
+            .and_then(Value::as_str)
+            .unwrap_or("unknown error")
+            .to_owned(),
+    }
+    .into())
+}
+
+impl Subsonic {
+    pub fn new(
+        http: reqwest::Client,
+        server: &str,
+        user: impl Into<String>,
+        password: impl Into<String>,
+        stream: StreamOptions,
+    ) -> Result<Self> {
+        Ok(Self {
+            http,
+            rest: rest_base(server)?,
+            user: user.into(),
+            password: password.into(),
+            stream,
+        })
+    }
+
+    /// Builds an authenticated URL for `endpoint` with extra query `params`.
+    ///
+    /// The URL carries a login token, so never show it to Discord users.
+    pub fn url(&self, endpoint: &str, params: &[(&str, &str)]) -> Url {
+        let mut url = self
+            .rest
+            .join(endpoint)
+            .expect("endpoint names are valid relative URLs");
+        let salt = Alphanumeric.sample_string(&mut rand::rng(), 16);
+        let token = auth_token(&self.password, &salt);
+        url.query_pairs_mut()
+            .append_pair("u", &self.user)
+            .append_pair("t", &token)
+            .append_pair("s", &salt)
+            .append_pair("v", API_VERSION)
+            .append_pair("c", CLIENT_NAME)
+            .append_pair("f", "json")
+            .extend_pairs(params);
+        url
+    }
+
+    async fn call<T: DeserializeOwned>(
+        &self,
+        endpoint: &str,
+        key: &str,
+        params: &[(&str, &str)],
+    ) -> Result<T> {
+        // reqwest errors print the URL, which holds the auth token: strip it.
+        let response = self
+            .http
+            .get(self.url(endpoint, params))
+            .send()
+            .await
+            .map_err(|e| anyhow!(e.without_url()))
+            .with_context(|| format!("couldn't reach Navidrome (`{endpoint}`)"))?;
+        let status = response.status();
+        if !status.is_success() {
+            bail!("Navidrome answered `{endpoint}` with HTTP {status}");
+        }
+        let body: Value = response
+            .json()
+            .await
+            .map_err(|e| anyhow!(e.without_url()))
+            .with_context(|| format!("Navidrome sent an unreadable `{endpoint}` response"))?;
+        parse_response(body, key)
+    }
+
+    /// Checks the server is reachable and the credentials work.
+    pub async fn ping(&self) -> Result<()> {
+        self.call::<Value>("ping", "ping", &[]).await.map(drop)
+    }
+
+    pub async fn search(
+        &self,
+        query: &str,
+        songs: u32,
+        albums: u32,
+        artists: u32,
+    ) -> Result<SearchResult> {
+        let (songs, albums, artists) = (songs.to_string(), albums.to_string(), artists.to_string());
+        self.call(
+            "search3",
+            "searchResult3",
+            &[
+                ("query", query),
+                ("songCount", &songs),
+                ("albumCount", &albums),
+                ("artistCount", &artists),
+            ],
+        )
+        .await
+    }
+
+    pub async fn song(&self, id: &str) -> Result<Song> {
+        self.call("getSong", "song", &[("id", id)]).await
+    }
+
+    /// An album with its songs.
+    pub async fn album(&self, id: &str) -> Result<Album> {
+        self.call("getAlbum", "album", &[("id", id)]).await
+    }
+
+    /// An artist with their albums (without songs).
+    pub async fn artist(&self, id: &str) -> Result<Artist> {
+        self.call("getArtist", "artist", &[("id", id)]).await
+    }
+
+    /// Everything by an artist: their albums oldest first, then songs they
+    /// are credited on elsewhere (features, compilations). Artists who only
+    /// appear as track artists have no albums of their own.
+    pub async fn artist_songs(&self, id: &str) -> Result<(Artist, Vec<Song>)> {
+        let mut artist = self.artist(id).await?;
+        artist.album.sort_by_key(|a| a.year.unwrap_or(i32::MAX));
+        let mut songs = Vec::new();
+        for album in &artist.album {
+            songs.extend(self.album(&album.id).await?.song);
+        }
+        let mut seen: std::collections::HashSet<String> =
+            songs.iter().map(|s| s.id.clone()).collect();
+        let found = self.search(&artist.name, 500, 0, 0).await?;
+        songs.extend(
+            found
+                .song
+                .into_iter()
+                .filter(|s| s.is_by(id) && seen.insert(s.id.clone())),
+        );
+        Ok((artist, songs))
+    }
+
+    /// Playlists visible to the bot's user (without entries).
+    pub async fn playlists(&self) -> Result<Vec<Playlist>> {
+        let list: PlaylistList = self.call("getPlaylists", "playlists", &[]).await?;
+        Ok(list.playlist)
+    }
+
+    /// A playlist with its entries.
+    pub async fn playlist(&self, id: &str) -> Result<Playlist> {
+        self.call("getPlaylist", "playlist", &[("id", id)]).await
+    }
+
+    pub async fn random_songs(&self, size: u32) -> Result<Vec<Song>> {
+        let size = size.to_string();
+        let list: SongList = self
+            .call("getRandomSongs", "randomSongs", &[("size", &size)])
+            .await?;
+        Ok(list.song)
+    }
+
+    /// The authenticated stream URL for a song, honouring the stream options.
+    pub fn stream_url(&self, id: &str) -> Url {
+        let bitrate = self.stream.max_bitrate.map(|b| b.to_string());
+        let mut params = vec![("id", id)];
+        if let Some(format) = &self.stream.format {
+            params.push(("format", format));
+        }
+        if let Some(bitrate) = &bitrate {
+            params.push(("maxBitRate", bitrate));
+        }
+        self.url("stream", &params)
+    }
+
+    /// Downloads cover art, returning the bytes and a file extension.
+    pub async fn cover_art(&self, id: &str, size: u32) -> Result<(Vec<u8>, &'static str)> {
+        let size = size.to_string();
+        let response = self
+            .http
+            .get(self.url("getCoverArt", &[("id", id), ("size", &size)]))
+            .send()
+            .await
+            .map_err(|e| anyhow!(e.without_url()))?;
+        let content_type = response
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or_default()
+            .to_owned();
+        if !response.status().is_success() || !content_type.starts_with("image/") {
+            bail!(
+                "no cover art for `{id}` ({}, {content_type})",
+                response.status()
+            );
+        }
+        let ext = match content_type.as_str() {
+            "image/png" => "png",
+            "image/webp" => "webp",
+            "image/gif" => "gif",
+            _ => "jpg",
+        };
+        let bytes = response
+            .bytes()
+            .await
+            .map_err(|e| anyhow!(e.without_url()))?;
+        Ok((bytes.to_vec(), ext))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn token_matches_spec_example() {
+        // Example from http://www.subsonic.org/pages/api.jsp
+        assert_eq!(
+            auth_token("sesame", "c19b2d"),
+            "26719a1196d2a940705a59634eb18eab"
+        );
+    }
+
+    #[test]
+    fn rest_base_normalises_addresses() {
+        for (input, want) in [
+            (
+                "https://music.example.com",
+                "https://music.example.com/rest/",
+            ),
+            (
+                "https://music.example.com/",
+                "https://music.example.com/rest/",
+            ),
+            (
+                "https://music.example.com/rest",
+                "https://music.example.com/rest/",
+            ),
+            (
+                "http://host:4533/navidrome/",
+                "http://host:4533/navidrome/rest/",
+            ),
+            ("https://x.org/nd/rest/?a=b", "https://x.org/nd/rest/"),
+        ] {
+            assert_eq!(rest_base(input).unwrap().as_str(), want, "{input}");
+        }
+        assert!(rest_base("music.example.com").is_err());
+        assert!(rest_base("ftp://music.example.com").is_err());
+    }
+
+    fn client() -> Subsonic {
+        Subsonic::new(
+            reqwest::Client::new(),
+            "https://music.example.com/",
+            "bot",
+            "hunter2",
+            StreamOptions {
+                format: Some("mp3".into()),
+                max_bitrate: Some(192),
+            },
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn urls_carry_salted_token_not_password() {
+        let url = client().stream_url("song 1");
+        assert_eq!(url.path(), "/rest/stream");
+        let q: std::collections::HashMap<_, _> = url.query_pairs().into_owned().collect();
+        assert_eq!(q["id"], "song 1");
+        assert_eq!(q["format"], "mp3");
+        assert_eq!(q["maxBitRate"], "192");
+        assert_eq!(q["u"], "bot");
+        assert_eq!(q["t"], auth_token("hunter2", &q["s"]));
+        assert_eq!(q["s"].len(), 16);
+        assert!(!url.as_str().contains("hunter2"));
+    }
+
+    #[test]
+    fn parses_search_results() {
+        let body = json!({"subsonic-response": {
+            "status": "ok", "version": "1.16.1",
+            "searchResult3": {
+                "song": [{"id": "s1", "title": "Song", "artist": "A", "album": "B",
+                          "albumId": "al1", "duration": 302, "coverArt": "mf-s1",
+                          "track": 1, "year": 2020, "isDir": false}],
+                "album": [{"id": "al1", "name": "B", "artist": "A", "songCount": 1}]
+            }
+        }});
+        let result: SearchResult = parse_response(body, "searchResult3").unwrap();
+        assert_eq!(result.song.len(), 1);
+        assert_eq!(result.song[0].duration, Some(302));
+        assert_eq!(result.song[0].cover_art.as_deref(), Some("mf-s1"));
+        assert_eq!(result.album[0].song_count, Some(1));
+        assert!(result.artist.is_empty());
+    }
+
+    #[test]
+    fn song_credits() {
+        let song: Song = serde_json::from_value(json!({
+            "id": "s1", "title": "T", "artistId": "main",
+            "artists": [{"id": "main", "name": "Main"}, {"id": "feat", "name": "Feat"}]
+        }))
+        .unwrap();
+        assert!(song.is_by("main") && song.is_by("feat") && !song.is_by("other"));
+    }
+
+    #[test]
+    fn empty_search_is_empty_not_error() {
+        let body = json!({"subsonic-response": {"status": "ok", "searchResult3": {}}});
+        let result: SearchResult = parse_response(body, "searchResult3").unwrap();
+        assert_eq!(result, SearchResult::default());
+        let body = json!({"subsonic-response": {"status": "ok"}});
+        let result: SearchResult = parse_response(body, "searchResult3").unwrap();
+        assert_eq!(result, SearchResult::default());
+    }
+
+    #[test]
+    fn failed_status_becomes_api_error() {
+        let body = json!({"subsonic-response": {
+            "status": "failed",
+            "error": {"code": 40, "message": "Wrong username or password"}
+        }});
+        let err = parse_response::<Value>(body, "ping").unwrap_err();
+        let api = err.downcast_ref::<ApiError>().unwrap();
+        assert_eq!(api.code, 40);
+        assert_eq!(
+            err.to_string(),
+            "Navidrome error 40: Wrong username or password"
+        );
+    }
+
+    #[test]
+    fn garbage_is_an_error() {
+        assert!(parse_response::<Value>(json!({"nope": 1}), "ping").is_err());
+    }
+}
