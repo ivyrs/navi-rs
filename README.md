@@ -53,6 +53,7 @@ Anything that plays music joins your voice channel first, so you don't need `/jo
 | `STREAM_MAX_BITRATE` | `320` (none for `raw`) | Transcoding bitrate cap in kbps. |
 | `DEFAULT_VOLUME` | `100` | Starting volume in percent. |
 | `ANNOUNCE_TRACKS` | `true` | Post a card when each song starts. |
+| `IDLE_LEAVE_MINUTES` | `5` | Pause when alone in voice, then leave and clear the queue after this many minutes (`0` disables). |
 | `RUST_LOG` | `info,navi_rs=debug` | Log filter. |
 
 The password is never sent to Navidrome directly; requests use the Subsonic salted-token login. Cover art is uploaded to Discord as an attachment instead of linked, because a Navidrome cover URL would contain a login token.

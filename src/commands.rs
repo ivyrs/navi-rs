@@ -620,6 +620,7 @@ pub async fn pause(ctx: Context<'_>) -> CommandResult {
     let call = connected_call(ctx).await?;
     current_track(&call).await?;
     call.lock().await.queue().pause()?;
+    ctx.data().guilds.set_paused_by_idle(guild_id(ctx)?, false);
     ctx.say("⏸️ Paused.").await?;
     Ok(())
 }
@@ -630,6 +631,7 @@ pub async fn resume(ctx: Context<'_>) -> CommandResult {
     let call = connected_call(ctx).await?;
     current_track(&call).await?;
     call.lock().await.queue().resume()?;
+    ctx.data().guilds.set_paused_by_idle(guild_id(ctx)?, false);
     ctx.say("▶️ Resumed.").await?;
     Ok(())
 }
@@ -723,15 +725,12 @@ pub async fn join(ctx: Context<'_>) -> CommandResult {
 pub async fn leave(ctx: Context<'_>) -> CommandResult {
     let guild = guild_id(ctx)?;
     let manager = songbird(ctx).await?;
-    let Some(call) = manager.get(guild) else {
-        bail!("I'm not in a voice channel.");
-    };
-    call.lock().await.queue().stop();
-    manager
-        .remove(guild)
+    if !player::leave_guild(&manager, &ctx.data().guilds, guild)
         .await
-        .context("couldn't leave the voice channel")?;
-    ctx.data().guilds.forget(guild);
+        .context("couldn't leave the voice channel")?
+    {
+        bail!("I'm not in a voice channel.");
+    }
     ctx.say("👋 Left the voice channel.").await?;
     Ok(())
 }

@@ -1,17 +1,17 @@
 //! Queueing songs into songbird and announcing what plays.
 
-use std::{collections::HashMap, sync::Arc, sync::Mutex as StdMutex};
+use std::{collections::HashMap, sync::Arc, sync::Mutex as StdMutex, time::Duration};
 
 use async_trait::async_trait;
 use poise::serenity_prelude::{
-    self as serenity, ChannelId, CreateAttachment, CreateEmbed, CreateMessage, GuildId,
+    self as serenity, ChannelId, CreateAttachment, CreateEmbed, CreateMessage, GuildId, VoiceState,
 };
 use songbird::{
     Call, Event, EventContext, EventHandler, TrackEvent,
     input::HttpRequest,
-    tracks::{Track, TrackHandle},
+    tracks::{PlayMode, Track, TrackHandle},
 };
-use tokio::sync::Mutex;
+use tokio::{sync::Mutex, task::AbortHandle};
 use uuid::Uuid;
 
 use crate::{
@@ -22,13 +22,17 @@ use crate::{
 pub const EMBED_COLOUR: u32 = 0x3b82f6;
 
 /// Per-guild settings that outlive a single command.
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 struct GuildState {
     volume: f32,
     /// Where "now playing" messages go: the channel of the last command.
     text_channel: Option<ChannelId>,
     /// The last track announced, so pause/resume doesn't announce again.
     last_announced: Option<Uuid>,
+    /// Whether playback was paused automatically because the channel emptied.
+    paused_by_idle: bool,
+    /// Pending auto-leave timer handle, aborted when someone rejoins or on leave.
+    idle_task: Option<AbortHandle>,
 }
 
 #[derive(Debug)]
@@ -53,6 +57,8 @@ impl GuildStates {
             volume: self.default_volume,
             text_channel: None,
             last_announced: None,
+            paused_by_idle: false,
+            idle_task: None,
         });
         f(state)
     }
@@ -78,9 +84,64 @@ impl GuildStates {
         self.with(guild, |s| s.last_announced.replace(track) != Some(track))
     }
 
-    pub fn forget(&self, guild: GuildId) {
-        self.with(guild, |s| s.last_announced = None);
+    pub fn set_paused_by_idle(&self, guild: GuildId, paused: bool) {
+        self.with(guild, |s| s.paused_by_idle = paused);
     }
+
+    /// Returns whether playback was paused by idle-leave and clears the flag.
+    pub fn take_paused_by_idle(&self, guild: GuildId) -> bool {
+        self.with(guild, |s| std::mem::take(&mut s.paused_by_idle))
+    }
+
+    pub fn has_idle_task(&self, guild: GuildId) -> bool {
+        self.with(guild, |s| {
+            s.idle_task.as_ref().is_some_and(|h| !h.is_finished())
+        })
+    }
+
+    pub fn set_idle_task(&self, guild: GuildId, task: AbortHandle) {
+        self.with(guild, |s| {
+            if let Some(prev) = s.idle_task.replace(task) {
+                prev.abort();
+            }
+        });
+    }
+
+    pub fn cancel_idle_task(&self, guild: GuildId) -> bool {
+        self.with(guild, |s| {
+            let Some(prev) = s.idle_task.take() else {
+                return false;
+            };
+            prev.abort();
+            true
+        })
+    }
+
+    pub fn forget(&self, guild: GuildId) {
+        self.with(guild, |s| {
+            s.last_announced = None;
+            s.paused_by_idle = false;
+            if let Some(prev) = s.idle_task.take() {
+                prev.abort();
+            }
+        });
+    }
+}
+
+/// Stops playback, disconnects from voice, and clears per-guild playback state.
+pub async fn leave_guild(
+    manager: &songbird::Songbird,
+    guilds: &GuildStates,
+    guild: GuildId,
+) -> anyhow::Result<bool> {
+    let Some(call) = manager.get(guild) else {
+        guilds.forget(guild);
+        return Ok(false);
+    };
+    call.lock().await.queue().stop();
+    manager.remove(guild).await?;
+    guilds.forget(guild);
+    Ok(true)
 }
 
 /// The song a queued track plays. Every track this bot queues carries one.
@@ -231,5 +292,182 @@ impl EventHandler for ReportError {
                 .await;
         }
         None
+    }
+}
+
+/// Counts non-bot users currently connected to `channel_id` in `guild_id`.
+pub fn non_bot_listeners(
+    ctx: &serenity::Context,
+    guild_id: GuildId,
+    channel_id: ChannelId,
+) -> Option<usize> {
+    let bot_id = ctx.cache.current_user().id;
+    let guild = ctx.cache.guild(guild_id)?;
+    let count = guild
+        .voice_states
+        .values()
+        .filter(|vs| vs.channel_id == Some(channel_id) && vs.user_id != bot_id)
+        .filter(|vs| {
+            let is_bot = vs
+                .member
+                .as_ref()
+                .map(|m| m.user.bot)
+                .or_else(|| guild.members.get(&vs.user_id).map(|m| m.user.bot))
+                .unwrap_or(false);
+            !is_bot
+        })
+        .count();
+    Some(count)
+}
+
+/// Serenity event handler that auto-pauses when everyone leaves the bot's
+/// voice channel, resumes if someone rejoins before the timeout, and leaves
+/// (clearing the queue) once the timeout elapses.
+pub struct IdleWatcher {
+    guilds: Arc<GuildStates>,
+    timeout: Option<Duration>,
+}
+
+impl IdleWatcher {
+    pub fn new(guilds: Arc<GuildStates>, timeout: Option<Duration>) -> Self {
+        Self { guilds, timeout }
+    }
+}
+
+#[async_trait]
+impl serenity::EventHandler for IdleWatcher {
+    async fn voice_state_update(
+        &self,
+        ctx: serenity::Context,
+        old: Option<VoiceState>,
+        new: VoiceState,
+    ) {
+        let Some(guild_id) = new
+            .guild_id
+            .or_else(|| old.as_ref().and_then(|s| s.guild_id))
+        else {
+            return;
+        };
+        let bot_id = ctx.cache.current_user().id;
+        if new.user_id == bot_id && new.channel_id.is_none() {
+            self.guilds.forget(guild_id);
+            return;
+        }
+        let Some(timeout) = self.timeout else {
+            return;
+        };
+        let Some(manager) = songbird::get(&ctx).await else {
+            return;
+        };
+        let Some(call) = manager.get(guild_id) else {
+            return;
+        };
+        let Some(songbird_channel) = call.lock().await.current_channel() else {
+            return;
+        };
+        let channel = ChannelId::new(songbird_channel.0.get());
+        let Some(listeners) = non_bot_listeners(&ctx, guild_id, channel) else {
+            return;
+        };
+
+        if listeners > 0 {
+            self.guilds.cancel_idle_task(guild_id);
+            if self.guilds.take_paused_by_idle(guild_id) {
+                let handler = call.lock().await;
+                if let Err(e) = handler.queue().resume() {
+                    tracing::debug!(guild = %guild_id, "couldn't resume after rejoin: {e}");
+                } else {
+                    tracing::info!(guild = %guild_id, "resumed playback after listener rejoined");
+                }
+            }
+            return;
+        }
+
+        // Already waiting to leave this empty channel.
+        if self.guilds.has_idle_task(guild_id) {
+            return;
+        }
+
+        // Pause immediately if a track is currently playing.
+        let current = call.lock().await.queue().current();
+        if let Some(track) = current
+            && let Ok(info) = track.get_info().await
+            && info.playing == PlayMode::Play
+        {
+            if let Err(e) = call.lock().await.queue().pause() {
+                tracing::debug!(guild = %guild_id, "couldn't pause on idle: {e}");
+            } else {
+                self.guilds.set_paused_by_idle(guild_id, true);
+                tracing::info!(guild = %guild_id, "paused playback because voice channel is empty");
+            }
+        }
+
+        let guilds = self.guilds.clone();
+        let http = ctx.http.clone();
+        let ctx_clone = ctx.clone();
+        let task = tokio::spawn(async move {
+            tokio::time::sleep(timeout).await;
+            let Some(manager) = songbird::get(&ctx_clone).await else {
+                return;
+            };
+            let Some(call) = manager.get(guild_id) else {
+                guilds.forget(guild_id);
+                return;
+            };
+            let Some(songbird_channel) = call.lock().await.current_channel() else {
+                guilds.forget(guild_id);
+                return;
+            };
+            let channel = ChannelId::new(songbird_channel.0.get());
+            if non_bot_listeners(&ctx_clone, guild_id, channel) != Some(0) {
+                return;
+            }
+            let text_channel = guilds.text_channel(guild_id);
+            match leave_guild(&manager, &guilds, guild_id).await {
+                Ok(true) => {
+                    tracing::info!(guild = %guild_id, "left voice channel due to inactivity");
+                    if let Some(ch) = text_channel {
+                        let msg = CreateMessage::new()
+                            .content("👋 Left the voice channel due to inactivity.");
+                        if let Err(e) = ch.send_message(&http, msg).await {
+                            tracing::warn!("couldn't post idle-leave message to {ch}: {e}");
+                        }
+                    }
+                }
+                Ok(false) => {}
+                Err(e) => {
+                    tracing::warn!(guild = %guild_id, "couldn't leave voice channel on idle: {e:#}");
+                }
+            }
+        });
+        self.guilds.set_idle_task(guild_id, task.abort_handle());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn idle_pause_flag_round_trips() {
+        let states = GuildStates::new(1.0, true);
+        let guild = GuildId::new(42);
+        assert!(!states.take_paused_by_idle(guild));
+        states.set_paused_by_idle(guild, true);
+        assert!(states.take_paused_by_idle(guild));
+        assert!(!states.take_paused_by_idle(guild));
+    }
+
+    #[tokio::test]
+    async fn forget_cancels_idle_task_and_clears_flag() {
+        let states = GuildStates::new(1.0, true);
+        let guild = GuildId::new(7);
+        states.set_paused_by_idle(guild, true);
+        let handle = tokio::spawn(std::future::pending::<()>()).abort_handle();
+        states.set_idle_task(guild, handle);
+        assert!(states.has_idle_task(guild));
+        states.forget(guild);
+        assert!(!states.take_paused_by_idle(guild));
+        assert!(!states.has_idle_task(guild));
     }
 }
