@@ -2,14 +2,18 @@
 
 pub mod commands;
 pub mod config;
+pub mod db;
 pub mod format;
 pub mod player;
 pub mod subsonic;
+pub mod teal;
+pub mod web;
 
 use std::sync::Arc;
 
 pub use player::GuildStates;
 pub use subsonic::Subsonic;
+pub use teal::TealClient;
 
 /// Shared state handed to every command.
 pub struct Data {
@@ -17,6 +21,7 @@ pub struct Data {
     /// HTTP client used for audio streams (shared with the Subsonic client).
     pub http: reqwest::Client,
     pub guilds: Arc<GuildStates>,
+    pub teal: Arc<TealClient>,
 }
 
 pub type Error = anyhow::Error;

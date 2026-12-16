@@ -22,7 +22,7 @@
 
       devShells = forAllSystems (pkgs: {
         default = pkgs.mkShell {
-          packages = with pkgs; [ cargo rustc clippy rustfmt rust-analyzer pkg-config cmake libopus ];
+          packages = with pkgs; [ cargo rustc clippy rustfmt rust-analyzer pkg-config cmake libopus nodejs ];
         };
       });
     };

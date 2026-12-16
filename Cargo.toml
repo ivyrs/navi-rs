@@ -8,12 +8,18 @@ license = "MIT"
 [dependencies]
 anyhow = "1"
 async-trait = "0.1"
+axum = { version = "0.8", features = ["ws"] }
+chrono = { version = "0.4", features = ["serde"] }
 dotenvy = "0.15"
+jacquard-common = "0.12"
+jacquard-identity = "0.12"
+jacquard-oauth = "0.12"
 md5 = "0.8"
 poise = "0.7.1"
 rand = "0.9"
 # songbird 0.6 is built on reqwest 0.12; we share its Client type for streaming.
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+rusqlite = { version = "0.35", features = ["bundled"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 serenity = { version = "0.12.5", features = ["voice"] }
@@ -21,6 +27,7 @@ songbird = { version = "0.6.1", features = ["builtin-queue"] }
 # Enable every container/codec so "raw" (untranscoded) streams decode too.
 symphonia = { version = "0.5", features = ["all"] }
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "signal"] }
+tower-http = { version = "0.6", features = ["fs"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 uuid = "1"

@@ -1,7 +1,9 @@
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use anyhow::Context as _;
-use navi_rs::{Data, Error, GuildStates, Subsonic, commands, config::Config};
+use navi_rs::{
+    Data, Error, GuildStates, Subsonic, TealClient, commands, config::Config, db::SqliteStore, web,
+};
 use poise::{CreateReply, serenity_prelude as serenity};
 use songbird::SerenityInit;
 use tracing_subscriber::EnvFilter;
@@ -33,11 +35,27 @@ async fn main() -> anyhow::Result<()> {
         .with_context(|| format!("couldn't log in to Navidrome at {}", config.navidrome_url))?;
     tracing::info!("logged in to Navidrome at {}", config.navidrome_url);
 
+    let db = SqliteStore::open(&config.database_path)?;
+    let teal = Arc::new(TealClient::new(
+        db,
+        http.clone(),
+        subsonic.clone(),
+        config.public_url.clone(),
+        config.scrobble_skip_deafened,
+    )?);
+
     let guilds = Arc::new(GuildStates::new(
         config.default_volume,
         config.announce_tracks,
     ));
+    let idle_watcher = navi_rs::player::IdleWatcher::new(guilds.clone(), config.idle_leave);
     let guild_id = config.guild_id;
+    let app_id = Arc::new(OnceLock::new());
+    let app_id_setup = app_id.clone();
+    let web_subsonic = subsonic.clone();
+    let web_http = http.clone();
+    let web_guilds = guilds.clone();
+    let web_teal = teal.clone();
 
     let framework = poise::Framework::builder()
         .options(poise::FrameworkOptions {
@@ -47,6 +65,7 @@ async fn main() -> anyhow::Result<()> {
         })
         .setup(move |ctx, ready, framework| {
             Box::pin(async move {
+                let _ = app_id_setup.set(ready.application.id.get());
                 let commands = &framework.options().commands;
                 match guild_id {
                     Some(guild) => {
@@ -63,6 +82,7 @@ async fn main() -> anyhow::Result<()> {
                     subsonic,
                     http,
                     guilds,
+                    teal,
                 })
             })
         })
@@ -70,10 +90,37 @@ async fn main() -> anyhow::Result<()> {
 
     let intents = serenity::GatewayIntents::GUILDS | serenity::GatewayIntents::GUILD_VOICE_STATES;
     let mut client = serenity::ClientBuilder::new(&config.discord_token, intents)
+        .event_handler(idle_watcher)
         .framework(framework)
         .register_songbird()
         .await
         .context("creating Discord client")?;
+
+    let songbird = client
+        .data
+        .read()
+        .await
+        .get::<songbird::SongbirdKey>()
+        .cloned()
+        .context("songbird missing from client data")?;
+
+    let web_state = web::WebState {
+        subsonic: web_subsonic,
+        http: web_http,
+        serenity_http: client.http.clone(),
+        serenity_cache: client.cache.clone(),
+        guilds: web_guilds,
+        songbird,
+        teal: web_teal,
+        app_id,
+        dev_guild_id: guild_id.map(|g| g.get()),
+        oauth_secret: config.discord_oauth_secret.clone(),
+    };
+    tokio::spawn(async move {
+        if let Err(e) = web::serve(config.http_bind, web_state).await {
+            tracing::error!("Activity HTTP server stopped: {e:#}");
+        }
+    });
 
     let shards = client.shard_manager.clone();
     tokio::spawn(async move {
