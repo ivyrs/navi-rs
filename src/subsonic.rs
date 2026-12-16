@@ -9,13 +9,13 @@ use std::fmt;
 use anyhow::{Context as _, Result, anyhow, bail};
 use rand::distr::{Alphanumeric, SampleString};
 use reqwest::Url;
-use serde::{Deserialize, de::DeserializeOwned};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::Value;
 
 pub const API_VERSION: &str = "1.16.1";
 pub const CLIENT_NAME: &str = "navi-rs";
 
-#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Song {
     pub id: String,
@@ -33,13 +33,18 @@ pub struct Song {
     pub cover_art: Option<String>,
     pub track: Option<u32>,
     pub year: Option<i32>,
+    pub music_brainz_id: Option<String>,
+    #[serde(default)]
+    pub isrc: Vec<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct ArtistRef {
     pub id: String,
     #[serde(default)]
     pub name: String,
+    pub music_brainz_id: Option<String>,
 }
 
 impl Song {
@@ -50,7 +55,7 @@ impl Song {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Album {
     pub id: String,
@@ -61,22 +66,25 @@ pub struct Album {
     pub song_count: Option<u32>,
     pub duration: Option<u64>,
     pub cover_art: Option<String>,
+    pub music_brainz_id: Option<String>,
     #[serde(default)]
     pub song: Vec<Song>,
 }
 
-#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Artist {
     pub id: String,
     #[serde(default)]
     pub name: String,
     pub album_count: Option<u32>,
+    pub cover_art: Option<String>,
+    pub music_brainz_id: Option<String>,
     #[serde(default)]
     pub album: Vec<Album>,
 }
 
-#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Playlist {
     pub id: String,
@@ -89,7 +97,7 @@ pub struct Playlist {
     pub entry: Vec<Song>,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct SearchResult {
     #[serde(default)]
     pub artist: Vec<Artist>,
