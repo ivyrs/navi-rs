@@ -1,0 +1,90 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>navi-rs</title>
+    <link rel="stylesheet" href="/src/style.css" />
+  </head>
+  <body>
+    <div id="app">
+      <header class="topbar">
+        <div class="brand">
+          <span class="dot"></span>
+          <h1>navi-rs</h1>
+        </div>
+        <div class="topbar-right">
+          <button id="btn-teal" class="pill-btn hidden" type="button">Link teal.fm</button>
+          <div id="status-pill" class="pill">Connecting…</div>
+        </div>
+      </header>
+
+      <div id="teal-bar" class="teal-bar hidden">
+        <form id="teal-form" class="teal-form">
+          <input
+            id="teal-handle"
+            type="text"
+            placeholder="Bluesky handle (e.g. alice.bsky.social)"
+            autocomplete="off"
+          />
+          <button type="submit">Authorize</button>
+          <button id="teal-cancel" type="button" class="secondary">Cancel</button>
+        </form>
+      </div>
+
+      <div id="error-banner" class="banner hidden"></div>
+
+      <main class="grid">
+        <section class="card now-playing">
+          <h2>Now Playing</h2>
+          <div id="now-playing-body" class="empty">Nothing playing.</div>
+          <div id="pip-extra" class="pip-extra">
+            <div class="progress-track">
+              <div id="pip-progress-fill" class="progress-fill"></div>
+            </div>
+            <div id="pip-next" class="pip-next"></div>
+          </div>
+          <div class="controls">
+            <button id="btn-join" class="hidden">Join Voice</button>
+            <button id="btn-pause" disabled>Pause</button>
+            <button id="btn-skip" disabled>Skip</button>
+            <button id="btn-shuffle" disabled>Shuffle</button>
+          </div>
+        </section>
+
+        <section class="card search-card">
+          <h2>Search Library</h2>
+          <form id="search-form" class="search-bar">
+            <input
+              id="search-input"
+              type="search"
+              placeholder="Search songs, albums, or artists…"
+              autocomplete="off"
+            />
+            <button type="submit">Search</button>
+          </form>
+          <div id="search-filters" class="filter-pills">
+            <button type="button" class="filter-pill active" data-filter="all">All</button>
+            <button type="button" class="filter-pill" data-filter="song">Songs</button>
+            <button type="button" class="filter-pill" data-filter="album">Albums</button>
+            <button type="button" class="filter-pill" data-filter="artist">Artists</button>
+          </div>
+          <div id="search-results" class="results">
+            <p class="empty">Type to search your Navidrome library.</p>
+          </div>
+        </section>
+
+        <section class="card queue-card">
+          <div class="section-head">
+            <h2>Up Next</h2>
+            <span id="queue-count" class="muted">0 tracks</span>
+          </div>
+          <ol id="queue-list" class="queue-list">
+            <li class="empty">Queue is empty.</li>
+          </ol>
+        </section>
+      </main>
+    </div>
+    <script type="module" src="/src/main.js"></script>
+  </body>
+</html>
