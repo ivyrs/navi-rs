@@ -2,6 +2,7 @@
 
 use std::{collections::HashMap, sync::Arc, sync::Mutex as StdMutex, time::Duration};
 
+use anyhow::Context as _;
 use async_trait::async_trait;
 use poise::serenity_prelude::{
     self as serenity, ChannelId, CreateAttachment, CreateEmbed, CreateMessage, GuildId, VoiceState,
@@ -11,12 +12,16 @@ use songbird::{
     input::HttpRequest,
     tracks::{PlayMode, Track, TrackHandle},
 };
-use tokio::{sync::Mutex, task::AbortHandle};
+use tokio::{
+    sync::{Mutex, broadcast},
+    task::AbortHandle,
+};
 use uuid::Uuid;
 
 use crate::{
     format::{duration, escape},
     subsonic::{Song, Subsonic},
+    teal::{self, TealClient},
 };
 
 pub const EMBED_COLOUR: u32 = 0x3b82f6;
@@ -33,6 +38,8 @@ struct GuildState {
     paused_by_idle: bool,
     /// Pending auto-leave timer handle, aborted when someone rejoins or on leave.
     idle_task: Option<AbortHandle>,
+    /// Pending teal.fm scrobble timer handle, aborted when the track changes or stops.
+    scrobble_task: Option<AbortHandle>,
 }
 
 #[derive(Debug)]
@@ -40,15 +47,26 @@ pub struct GuildStates {
     inner: StdMutex<HashMap<GuildId, GuildState>>,
     default_volume: f32,
     pub announce: bool,
+    updates: broadcast::Sender<GuildId>,
 }
 
 impl GuildStates {
     pub fn new(default_volume: f32, announce: bool) -> Self {
+        let (updates, _) = broadcast::channel(64);
         Self {
             inner: StdMutex::default(),
             default_volume,
             announce,
+            updates,
         }
+    }
+
+    pub fn subscribe(&self) -> broadcast::Receiver<GuildId> {
+        self.updates.subscribe()
+    }
+
+    pub fn notify(&self, guild: GuildId) {
+        let _ = self.updates.send(guild);
     }
 
     fn with<R>(&self, guild: GuildId, f: impl FnOnce(&mut GuildState) -> R) -> R {
@@ -59,6 +77,7 @@ impl GuildStates {
             last_announced: None,
             paused_by_idle: false,
             idle_task: None,
+            scrobble_task: None,
         });
         f(state)
     }
@@ -117,6 +136,14 @@ impl GuildStates {
         })
     }
 
+    pub fn set_scrobble_task(&self, guild: GuildId, task: AbortHandle) {
+        self.with(guild, |s| {
+            if let Some(prev) = s.scrobble_task.replace(task) {
+                prev.abort();
+            }
+        });
+    }
+
     pub fn forget(&self, guild: GuildId) {
         self.with(guild, |s| {
             s.last_announced = None;
@@ -124,8 +151,45 @@ impl GuildStates {
             if let Some(prev) = s.idle_task.take() {
                 prev.abort();
             }
+            if let Some(prev) = s.scrobble_task.take() {
+                prev.abort();
+            }
         });
     }
+}
+
+/// Joins `channel` in `guild` (or returns the existing connected call) and
+/// registers track announcement / error handlers.
+pub async fn join_channel(
+    manager: &songbird::Songbird,
+    guild: GuildId,
+    channel: ChannelId,
+    http: Arc<serenity::Http>,
+    cache: Arc<serenity::Cache>,
+    guilds: Arc<GuildStates>,
+    subsonic: Subsonic,
+    teal: Arc<TealClient>,
+) -> anyhow::Result<Arc<Mutex<Call>>> {
+    let existing = manager.get(guild);
+    if let Some(call) = &existing
+        && call.lock().await.current_channel().is_some()
+    {
+        return Ok(call.clone());
+    }
+    let call = manager
+        .join(guild, channel)
+        .await
+        .context("couldn't join voice channel")?;
+    let mut handler = call.lock().await;
+    if let Err(e) = handler.deafen(true).await {
+        tracing::debug!("couldn't self-deafen: {e}");
+    }
+    if existing.is_none() {
+        register_call_events(&mut handler, guild, http, cache, guilds.clone(), subsonic, teal);
+    }
+    drop(handler);
+    guilds.notify(guild);
+    Ok(call)
 }
 
 /// Stops playback, disconnects from voice, and clears per-guild playback state.
@@ -141,6 +205,7 @@ pub async fn leave_guild(
     call.lock().await.queue().stop();
     manager.remove(guild).await?;
     guilds.forget(guild);
+    guilds.notify(guild);
     Ok(true)
 }
 
@@ -149,16 +214,19 @@ pub fn song_of(handle: &TrackHandle) -> Arc<Song> {
     handle.data::<Song>()
 }
 
-/// Adds `songs` to the end of the guild queue; playback starts by itself if
-/// the queue was empty. Returns the new tracks' handles.
+/// Adds `songs` to the guild queue (at the end, or right after the current
+/// song when `next` is true); playback starts by itself if the queue was empty.
+/// Returns the new tracks' handles.
 pub async fn enqueue(
     call: &Arc<Mutex<Call>>,
     songs: Vec<Song>,
     subsonic: &Subsonic,
     http: &reqwest::Client,
     volume: f32,
+    next: bool,
 ) -> Vec<TrackHandle> {
     let mut handler = call.lock().await;
+    let queued_before = handler.queue().len();
     let mut handles = Vec::with_capacity(songs.len());
     for song in songs {
         let url = subsonic.stream_url(&song.id);
@@ -166,6 +234,14 @@ pub async fn enqueue(
         let input = HttpRequest::new(http.clone(), url.to_string());
         let track = Track::new_with_data(input.into(), Arc::new(song)).volume(volume);
         handles.push(handler.enqueue(track).await);
+    }
+    let count = handles.len();
+    if next && queued_before > 1 && count > 0 {
+        handler.queue().modify_queue(|queue| {
+            if queue.len() > count + 1 {
+                queue.make_contiguous()[1..].rotate_right(count);
+            }
+        });
     }
     handles
 }
@@ -215,14 +291,18 @@ pub fn register_call_events(
     call: &mut Call,
     guild: GuildId,
     http: Arc<serenity::Http>,
+    cache: Arc<serenity::Cache>,
     guilds: Arc<GuildStates>,
     subsonic: Subsonic,
+    teal: Arc<TealClient>,
 ) {
     let notifier = Notifier {
         guild,
         http,
+        cache,
         guilds,
         subsonic,
+        teal,
     };
     call.add_global_event(Event::Track(TrackEvent::Play), Announce(notifier.clone()));
     call.add_global_event(Event::Track(TrackEvent::Error), ReportError(notifier));
@@ -232,8 +312,10 @@ pub fn register_call_events(
 struct Notifier {
     guild: GuildId,
     http: Arc<serenity::Http>,
+    cache: Arc<serenity::Cache>,
     guilds: Arc<GuildStates>,
     subsonic: Subsonic,
+    teal: Arc<TealClient>,
 }
 
 impl Notifier {
@@ -257,10 +339,49 @@ impl EventHandler for Announce {
         };
         let n = &self.0;
         for (_, handle) in tracks.iter() {
+            n.guilds.notify(n.guild);
+            let song = song_of(handle);
+            let played_at = chrono::Utc::now();
+
+            // Update teal.fm listening status and schedule scrobble after 30s / 50%.
+            let bot_vc = n.cache.guild(n.guild).and_then(|g| {
+                g.voice_states
+                    .get(&n.cache.current_user().id)
+                    .and_then(|vs| vs.channel_id)
+            });
+            if let Some(vc_id) = bot_vc {
+                let listeners = teal::vc_listener_ids(
+                    &n.cache,
+                    n.guild,
+                    vc_id,
+                    n.teal.skip_deafened,
+                );
+                let teal = n.teal.clone();
+                let status_song = (*song).clone();
+                let status_listeners = listeners.clone();
+                tokio::spawn(async move {
+                    teal.update_status_for_listeners(&status_listeners, &status_song)
+                        .await;
+                });
+
+                let teal = n.teal.clone();
+                let cache = n.cache.clone();
+                let scrobble_song = (*song).clone();
+                let guild_id = n.guild;
+                let delay = teal::scrobble_delay(song.duration);
+                let task = tokio::spawn(async move {
+                    tokio::time::sleep(delay).await;
+                    let listeners =
+                        teal::vc_listener_ids(&cache, guild_id, vc_id, teal.skip_deafened);
+                    teal.scrobble_for_listeners(&listeners, &scrobble_song, played_at)
+                        .await;
+                });
+                n.guilds.set_scrobble_task(n.guild, task.abort_handle());
+            }
+
             if !n.guilds.announce || !n.guilds.mark_announced(n.guild, handle.uuid()) {
                 continue;
             }
-            let song = song_of(handle);
             tracing::info!(guild = %n.guild, "now playing {} ({})", song.title, song.id);
             let (embed, cover) = song_embed(&n.subsonic, &song, "Now playing").await;
             let mut message = CreateMessage::new().embed(embed);

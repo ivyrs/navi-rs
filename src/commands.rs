@@ -44,6 +44,7 @@ pub fn all() -> Vec<poise::Command<Data, Error>> {
         volume(),
         join(),
         leave(),
+        tealfm(),
     ]
 }
 
@@ -86,36 +87,27 @@ async fn join_author(ctx: Context<'_>) -> Result<Arc<Mutex<Call>>, Error> {
     let data = ctx.data();
     data.guilds.set_text_channel(guild, ctx.channel_id());
 
-    let existing = manager.get(guild);
-    if let Some(call) = &existing
-        && call.lock().await.current_channel().is_some()
-    {
-        return Ok(call.clone());
-    }
     let channel = author_voice_channel(ctx).context("Join a voice channel first.")?;
-    let call = manager
-        .join(guild, channel)
-        .await
-        .context("couldn't join your voice channel")?;
-    let mut handler = call.lock().await;
-    if let Err(e) = handler.deafen(true).await {
-        tracing::debug!("couldn't self-deafen: {e}");
-    }
-    if existing.is_none() {
-        player::register_call_events(
-            &mut handler,
-            guild,
-            ctx.serenity_context().http.clone(),
-            data.guilds.clone(),
-            data.subsonic.clone(),
-        );
-    }
-    drop(handler);
-    Ok(call)
+    player::join_channel(
+        &manager,
+        guild,
+        channel,
+        ctx.serenity_context().http.clone(),
+        ctx.serenity_context().cache.clone(),
+        data.guilds.clone(),
+        data.subsonic.clone(),
+        data.teal.clone(),
+    )
+    .await
 }
 
 /// Queues songs and replies with what happened.
-async fn queue_songs(ctx: Context<'_>, songs: Vec<Song>, what: String) -> CommandResult {
+async fn queue_songs(
+    ctx: Context<'_>,
+    songs: Vec<Song>,
+    what: String,
+    next: bool,
+) -> CommandResult {
     if songs.is_empty() {
         bail!("{what} has no songs.");
     }
@@ -131,8 +123,10 @@ async fn queue_songs(ctx: Context<'_>, songs: Vec<Song>, what: String) -> Comman
         &data.subsonic,
         &data.http,
         data.guilds.volume(guild),
+        next,
     )
     .await;
+    data.guilds.notify(guild);
 
     // Starting from an empty queue: show the now-playing card as the reply,
     // unless the track's own announcement got there first.
@@ -156,11 +150,13 @@ async fn queue_songs(ctx: Context<'_>, songs: Vec<Song>, what: String) -> Comman
         return Ok(());
     }
 
-    let message = match (count, queued_before) {
-        (1, 0) => format!("▶️ Playing {}", song_line(&first)),
-        (1, n) => format!("➕ Queued {} at position {n}", song_line(&first)),
-        (_, 0) => format!("▶️ Playing {what} ({count} songs)"),
-        (_, _) => format!("➕ Queued {what} ({count} songs)"),
+    let message = match (count, queued_before, next) {
+        (1, 0, _) => format!("▶️ Playing {}", song_line(&first)),
+        (1, _, true) => format!("⏭️ Queued {} next", song_line(&first)),
+        (1, n, false) => format!("➕ Queued {} at position {n}", song_line(&first)),
+        (_, 0, _) => format!("▶️ Playing {what} ({count} songs)"),
+        (_, _, true) => format!("⏭️ Queued {what} next ({count} songs)"),
+        (_, _, false) => format!("➕ Queued {what} ({count} songs)"),
     };
     ctx.say(message).await?;
     Ok(())
@@ -285,6 +281,7 @@ pub async fn play(
     #[description = "Song title or artist"]
     #[autocomplete = "autocomplete_song"]
     song: String,
+    #[description = "Queue next (right after the current song)"] next: Option<bool>,
 ) -> CommandResult {
     ctx.defer().await?;
     let subsonic = &ctx.data().subsonic;
@@ -299,7 +296,7 @@ pub async fn play(
             .ok_or_else(|| anyhow!("No songs match `{}`.", truncate(&song, 100)))?,
     };
     let what = format!("**{}**", escape(&song.title));
-    queue_songs(ctx, vec![song], what).await
+    queue_songs(ctx, vec![song], what, next.unwrap_or(false)).await
 }
 
 /// Queue a whole album
@@ -310,6 +307,7 @@ pub async fn album(
     #[autocomplete = "autocomplete_album"]
     album: String,
     #[description = "Shuffle the album's songs"] shuffle: Option<bool>,
+    #[description = "Queue next (right after the current song)"] next: Option<bool>,
 ) -> CommandResult {
     ctx.defer().await?;
     let subsonic = &ctx.data().subsonic;
@@ -331,7 +329,7 @@ pub async fn album(
         album.song.shuffle(&mut rand::rng());
     }
     let what = format!("the album **{}**", escape(&album.name));
-    queue_songs(ctx, album.song, what).await
+    queue_songs(ctx, album.song, what, next.unwrap_or(false)).await
 }
 
 /// Queue every album by an artist
@@ -342,6 +340,7 @@ pub async fn artist(
     #[autocomplete = "autocomplete_artist"]
     artist: String,
     #[description = "Shuffle the songs"] shuffle: Option<bool>,
+    #[description = "Queue next (right after the current song)"] next: Option<bool>,
 ) -> CommandResult {
     ctx.defer().await?;
     let subsonic = &ctx.data().subsonic;
@@ -363,7 +362,7 @@ pub async fn artist(
         songs.shuffle(&mut rand::rng());
     }
     let what = format!("everything by **{}**", escape(&artist.name));
-    queue_songs(ctx, songs, what).await
+    queue_songs(ctx, songs, what, next.unwrap_or(false)).await
 }
 
 /// Queue one of your Navidrome playlists
@@ -374,6 +373,7 @@ pub async fn playlist(
     #[autocomplete = "autocomplete_playlist"]
     playlist: String,
     #[description = "Shuffle the playlist"] shuffle: Option<bool>,
+    #[description = "Queue next (right after the current song)"] next: Option<bool>,
 ) -> CommandResult {
     ctx.defer().await?;
     let subsonic = &ctx.data().subsonic;
@@ -392,7 +392,7 @@ pub async fn playlist(
         playlist.entry.shuffle(&mut rand::rng());
     }
     let what = format!("the playlist **{}**", escape(&playlist.name));
-    queue_songs(ctx, playlist.entry, what).await
+    queue_songs(ctx, playlist.entry, what, next.unwrap_or(false)).await
 }
 
 /// Queue random songs from the library
@@ -403,6 +403,7 @@ pub async fn random(
     #[min = 1]
     #[max = 200]
     count: Option<u32>,
+    #[description = "Queue next (right after the current song)"] next: Option<bool>,
 ) -> CommandResult {
     ctx.defer().await?;
     let songs = ctx
@@ -410,7 +411,7 @@ pub async fn random(
         .subsonic
         .random_songs(count.unwrap_or(25))
         .await?;
-    queue_songs(ctx, songs, "random songs".into()).await
+    queue_songs(ctx, songs, "random songs".into(), next.unwrap_or(false)).await
 }
 
 /// Search the library without playing anything
@@ -732,5 +733,82 @@ pub async fn leave(ctx: Context<'_>) -> CommandResult {
         bail!("I'm not in a voice channel.");
     }
     ctx.say("👋 Left the voice channel.").await?;
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// teal.fm / ATProto scrobbling
+
+/// Link or manage your Bluesky / teal.fm scrobbling
+#[poise::command(
+    slash_command,
+    subcommands("tealfm_link", "tealfm_status", "tealfm_toggle", "tealfm_unlink"),
+    subcommand_required
+)]
+pub async fn tealfm(_ctx: Context<'_>) -> CommandResult {
+    Ok(())
+}
+
+/// Link your Bluesky / ATProto account for teal.fm scrobbling
+#[poise::command(slash_command, rename = "link", ephemeral)]
+pub async fn tealfm_link(
+    ctx: Context<'_>,
+    #[description = "Your Bluesky handle (e.g. alice.bsky.social) or PDS URL"] handle: String,
+) -> CommandResult {
+    ctx.defer_ephemeral().await?;
+    let url = ctx
+        .data()
+        .teal
+        .start_link(ctx.author().id.get(), &handle)
+        .await?;
+    ctx.say(format!(
+        "Open this link to authorize **navi-rs** with your Bluesky / ATProto account:\n{url}"
+    ))
+    .await?;
+    Ok(())
+}
+
+/// Check your teal.fm link and scrobbling status
+#[poise::command(slash_command, rename = "status", ephemeral)]
+pub async fn tealfm_status(ctx: Context<'_>) -> CommandResult {
+    let link = ctx.data().teal.db.get_teal_link(ctx.author().id.get())?;
+    let msg = match link {
+        Some(l) => format!(
+            "Linked to `{}` — scrobbling is **{}**.",
+            l.did,
+            if l.enabled { "enabled" } else { "paused" }
+        ),
+        None => "Not linked yet. Use `/tealfm link <handle>` to connect your Bluesky account."
+            .to_owned(),
+    };
+    ctx.say(msg).await?;
+    Ok(())
+}
+
+/// Enable or pause teal.fm scrobbling without unlinking
+#[poise::command(slash_command, rename = "toggle", ephemeral)]
+pub async fn tealfm_toggle(ctx: Context<'_>) -> CommandResult {
+    let uid = ctx.author().id.get();
+    let Some(link) = ctx.data().teal.db.get_teal_link(uid)? else {
+        bail!("Not linked yet. Use `/tealfm link <handle>` first.");
+    };
+    let next = !link.enabled;
+    ctx.data().teal.db.set_teal_enabled(uid, next)?;
+    ctx.say(format!(
+        "teal.fm scrobbling is now **{}**.",
+        if next { "enabled" } else { "paused" }
+    ))
+    .await?;
+    Ok(())
+}
+
+/// Unlink your Bluesky / teal.fm account
+#[poise::command(slash_command, rename = "unlink", ephemeral)]
+pub async fn tealfm_unlink(ctx: Context<'_>) -> CommandResult {
+    if ctx.data().teal.unlink(ctx.author().id.get()).await? {
+        ctx.say("Unlinked your teal.fm / ATProto account.").await?;
+    } else {
+        ctx.say("You don't have a linked teal.fm account.").await?;
+    }
     Ok(())
 }
