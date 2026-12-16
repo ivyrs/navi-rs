@@ -9,14 +9,32 @@
       forAllSystems = f: nixpkgs.lib.genAttrs systems (system: f nixpkgs.legacyPackages.${system});
     in
     {
-      packages = forAllSystems (pkgs: {
+      packages = forAllSystems (pkgs: let
+        web = pkgs.buildNpmPackage {
+          pname = "navi-rs-web";
+          version = "0.2.0";
+          src = ./web;
+          npmDeps = pkgs.importNpmLock { npmRoot = ./web; };
+          npmConfigHook = pkgs.importNpmLock.npmConfigHook;
+          installPhase = ''
+            runHook preInstall
+            mkdir -p $out
+            cp -r dist/* $out/
+            runHook postInstall
+          '';
+        };
+      in {
         default = pkgs.rustPlatform.buildRustPackage {
           pname = "navi-rs";
           version = "0.2.0";
           src = ./.;
           cargoLock.lockFile = ./Cargo.lock;
           nativeBuildInputs = [ pkgs.pkg-config pkgs.cmake ];
-          buildInputs = [ pkgs.libopus ];
+          buildInputs = [ pkgs.libopus pkgs.sqlite ];
+          postInstall = ''
+            mkdir -p $out/share/navi-rs/web/dist
+            cp -r ${web}/* $out/share/navi-rs/web/dist/
+          '';
         };
       });
 
