@@ -1,6 +1,6 @@
 //! Configuration from environment variables (and an optional `.env` file).
 
-use std::{env, time::Duration};
+use std::{env, net::SocketAddr, path::PathBuf, time::Duration};
 
 use anyhow::{Context as _, Result, bail};
 use poise::serenity_prelude::GuildId;
@@ -21,6 +21,16 @@ pub struct Config {
     pub announce_tracks: bool,
     /// Leave and clear the queue after everyone else leaves for this long (`None` disables).
     pub idle_leave: Option<Duration>,
+    /// Address for the Activity HTTP/API server (`HTTP_BIND`, default `127.0.0.1:3000`).
+    pub http_bind: SocketAddr,
+    /// OAuth2 client secret for Discord Activity token exchange (`DISCORD_OAUTH_SECRET`).
+    pub discord_oauth_secret: Option<String>,
+    /// Public HTTPS base URL for ATProto/teal.fm OAuth (`PUBLIC_URL`).
+    pub public_url: Option<String>,
+    /// SQLite database path (`DATABASE_PATH`, default `navi-bot.db`).
+    pub database_path: PathBuf,
+    /// Skip deafened listeners when scrobbling (`SCROBBLE_SKIP_DEAFENED`, default `true`).
+    pub scrobble_skip_deafened: bool,
 }
 
 fn required(name: &str) -> Result<String> {
@@ -93,6 +103,19 @@ impl Config {
                 .transpose()?
                 .unwrap_or(true),
             idle_leave,
+            http_bind: optional("HTTP_BIND")
+                .map(|v| v.parse().context("HTTP_BIND must be a socket address like 127.0.0.1:3000"))
+                .transpose()?
+                .unwrap_or_else(|| SocketAddr::from(([127, 0, 0, 1], 3000))),
+            discord_oauth_secret: optional("DISCORD_OAUTH_SECRET"),
+            public_url: optional("PUBLIC_URL").map(|u| u.trim_end_matches('/').to_owned()),
+            database_path: optional("DATABASE_PATH")
+                .map(PathBuf::from)
+                .unwrap_or_else(|| PathBuf::from("navi-bot.db")),
+            scrobble_skip_deafened: optional("SCROBBLE_SKIP_DEAFENED")
+                .map(|v| parse_bool("SCROBBLE_SKIP_DEAFENED", &v))
+                .transpose()?
+                .unwrap_or(true),
         })
     }
 }
