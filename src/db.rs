@@ -18,6 +18,19 @@ use jacquard_oauth::{
     session::{AuthRequestData, ClientSessionData},
 };
 use rusqlite::{Connection, OptionalExtension, params};
+use serde::{Deserialize, Serialize};
+
+use crate::subsonic::Song;
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct PersistedGuildQueue {
+    pub voice_channel_id: u64,
+    pub text_channel_id: Option<u64>,
+    pub volume: f32,
+    pub paused: bool,
+    pub position_secs: u64,
+    pub songs: Vec<Song>,
+}
 
 #[derive(Debug, Clone)]
 pub struct TealLink {
@@ -63,6 +76,11 @@ impl SqliteStore {
                 handle TEXT,
                 enabled INTEGER NOT NULL DEFAULT 1,
                 linked_at INTEGER NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS guild_queues (
+                guild_id INTEGER PRIMARY KEY,
+                data TEXT NOT NULL,
+                updated_at INTEGER NOT NULL
             );
             ",
         )?;
@@ -340,5 +358,88 @@ impl ClientAuthStore for SqliteStore {
             }
         }
         Ok(keys)
+    }
+}
+
+impl SqliteStore {
+    pub fn save_guild_queue(&self, guild_id: u64, queue: &PersistedGuildQueue) -> Result<()> {
+        let data = serde_json::to_string(queue)?;
+        let now = chrono::Utc::now().timestamp();
+        self.with_conn(|c| {
+            c.execute(
+                "
+                INSERT INTO guild_queues (guild_id, data, updated_at)
+                VALUES (?1, ?2, ?3)
+                ON CONFLICT(guild_id) DO UPDATE SET data = excluded.data, updated_at = excluded.updated_at
+                ",
+                params![guild_id as i64, data, now],
+            )
+        })?;
+        Ok(())
+    }
+
+    pub fn delete_guild_queue(&self, guild_id: u64) -> Result<()> {
+        self.with_conn(|c| {
+            c.execute(
+                "DELETE FROM guild_queues WHERE guild_id = ?1",
+                params![guild_id as i64],
+            )
+        })?;
+        Ok(())
+    }
+
+    pub fn load_all_guild_queues(&self) -> Result<Vec<(u64, PersistedGuildQueue)>> {
+        let rows = self.with_conn(|c| {
+            let mut stmt = c.prepare("SELECT guild_id, data FROM guild_queues")?;
+            let iter = stmt.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))?;
+            iter.collect::<rusqlite::Result<Vec<_>>>()
+        })?;
+        let mut out = Vec::with_capacity(rows.len());
+        for (gid, raw) in rows {
+            match serde_json::from_str::<PersistedGuildQueue>(&raw) {
+                Ok(q) => out.push((gid as u64, q)),
+                Err(e) => tracing::warn!(guild = gid, "ignoring corrupt saved queue: {e}"),
+            }
+        }
+        Ok(out)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn guild_queue_round_trips_and_deletes() {
+        let store = SqliteStore::open(Path::new(":memory:")).unwrap();
+        let queue = PersistedGuildQueue {
+            voice_channel_id: 111,
+            text_channel_id: Some(222),
+            volume: 0.75,
+            paused: true,
+            position_secs: 42,
+            songs: vec![Song {
+                id: "s1".into(),
+                title: "Track One".into(),
+                artist: Some("Artist".into()),
+                album: Some("Album".into()),
+                album_id: None,
+                artist_id: None,
+                artists: Vec::new(),
+                duration: Some(180),
+                cover_art: None,
+                track: Some(1),
+                year: Some(2024),
+                isrc: Vec::new(),
+                music_brainz_id: None,
+            }],
+        };
+
+        store.save_guild_queue(99, &queue).unwrap();
+        let loaded = store.load_all_guild_queues().unwrap();
+        assert_eq!(loaded, vec![(99, queue)]);
+
+        store.delete_guild_queue(99).unwrap();
+        assert!(store.load_all_guild_queues().unwrap().is_empty());
     }
 }

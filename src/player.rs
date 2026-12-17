@@ -1,6 +1,13 @@
 //! Queueing songs into songbird and announcing what plays.
 
-use std::{collections::HashMap, sync::Arc, sync::Mutex as StdMutex, time::Duration};
+use std::{
+    collections::HashMap,
+    sync::{
+        Arc, Mutex as StdMutex,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Duration,
+};
 
 use anyhow::Context as _;
 use async_trait::async_trait;
@@ -19,6 +26,7 @@ use tokio::{
 use uuid::Uuid;
 
 use crate::{
+    db::{PersistedGuildQueue, SqliteStore},
     format::{duration, escape},
     subsonic::{Song, Subsonic},
     teal::{self, TealClient},
@@ -48,6 +56,7 @@ pub struct GuildStates {
     default_volume: f32,
     pub announce: bool,
     updates: broadcast::Sender<GuildId>,
+    shutting_down: AtomicBool,
 }
 
 impl GuildStates {
@@ -58,7 +67,21 @@ impl GuildStates {
             default_volume,
             announce,
             updates,
+            shutting_down: AtomicBool::new(false),
         }
+    }
+
+    pub fn begin_shutdown(&self) {
+        self.shutting_down.store(true, Ordering::SeqCst);
+    }
+
+    pub fn is_shutting_down(&self) -> bool {
+        self.shutting_down.load(Ordering::SeqCst)
+    }
+
+    pub fn guild_ids(&self) -> Vec<GuildId> {
+        let map = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        map.keys().copied().collect()
     }
 
     pub fn subscribe(&self) -> broadcast::Receiver<GuildId> {
@@ -251,6 +274,196 @@ pub async fn enqueue(
         });
     }
     handles
+}
+
+/// Captures a guild's current voice channel, queue, and playback position if connected.
+pub async fn snapshot_guild_queue(
+    songbird: &songbird::Songbird,
+    guilds: &GuildStates,
+    guild: GuildId,
+) -> Option<PersistedGuildQueue> {
+    let call = songbird.get(guild)?;
+    let (vc_id, tracks) = {
+        let handler = call.lock().await;
+        let vc = handler.current_channel()?;
+        (vc.0.get(), handler.queue().current_queue())
+    };
+    let songs: Vec<Song> = tracks.iter().map(|h| (*song_of(h)).clone()).collect();
+    let (position_secs, paused) = if let Some(first) = tracks.first() {
+        let info = first.get_info().await.ok();
+        let pos = info
+            .as_ref()
+            .map(|i| i.position.as_secs())
+            .unwrap_or(0);
+        let paused = info.is_some_and(|i| i.playing == PlayMode::Pause);
+        (pos, paused)
+    } else {
+        (0, false)
+    };
+    Some(PersistedGuildQueue {
+        voice_channel_id: vc_id,
+        text_channel_id: guilds.text_channel(guild).map(|c| c.get()),
+        volume: guilds.volume(guild),
+        paused,
+        position_secs,
+        songs,
+    })
+}
+
+/// Saves all currently connected guild queues to SQLite (used on graceful shutdown).
+pub async fn persist_active_queues(
+    songbird: &songbird::Songbird,
+    guilds: &GuildStates,
+    db: &SqliteStore,
+) {
+    for guild in guilds.guild_ids() {
+        if let Some(snapshot) = snapshot_guild_queue(songbird, guilds, guild).await
+            && let Err(e) = db.save_guild_queue(guild.get(), &snapshot)
+        {
+            tracing::warn!(guild = %guild, "failed to save guild queue: {e:#}");
+        }
+    }
+}
+
+/// Keeps SQLite in sync with queue updates and periodic playback position ticks.
+pub fn spawn_persistence_loop(
+    songbird: Arc<songbird::Songbird>,
+    guilds: Arc<GuildStates>,
+    db: SqliteStore,
+) {
+    tokio::spawn(async move {
+        let mut rx = guilds.subscribe();
+        let mut tick = tokio::time::interval(Duration::from_secs(10));
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+
+        loop {
+            tokio::select! {
+                msg = rx.recv() => {
+                    if guilds.is_shutting_down() {
+                        break;
+                    }
+                    match msg {
+                        Ok(guild) => {
+                            match snapshot_guild_queue(&songbird, &guilds, guild).await {
+                                Some(snapshot) => {
+                                    if let Err(e) = db.save_guild_queue(guild.get(), &snapshot) {
+                                        tracing::warn!(guild = %guild, "failed to persist queue: {e:#}");
+                                    }
+                                }
+                                None => {
+                                    if let Err(e) = db.delete_guild_queue(guild.get()) {
+                                        tracing::warn!(guild = %guild, "failed to clear persisted queue: {e:#}");
+                                    }
+                                }
+                            }
+                        }
+                        Err(broadcast::error::RecvError::Lagged(_)) => {
+                            persist_active_queues(&songbird, &guilds, &db).await;
+                        }
+                        Err(broadcast::error::RecvError::Closed) => break,
+                    }
+                }
+                _ = tick.tick() => {
+                    if guilds.is_shutting_down() {
+                        break;
+                    }
+                    persist_active_queues(&songbird, &guilds, &db).await;
+                }
+            }
+        }
+    });
+}
+
+/// Restores saved guild queues after Gateway caches finish populating.
+pub async fn restore_guild_queues(
+    ctx: serenity::Context,
+    songbird: Arc<songbird::Songbird>,
+    guilds: Arc<GuildStates>,
+    subsonic: Subsonic,
+    http: reqwest::Client,
+    teal: Arc<TealClient>,
+    db: SqliteStore,
+) {
+    let saved = match db.load_all_guild_queues() {
+        Ok(list) => list,
+        Err(e) => {
+            tracing::warn!("failed to load persisted queues: {e:#}");
+            return;
+        }
+    };
+    if saved.is_empty() {
+        return;
+    }
+
+    // Wait briefly for GUILD_CREATE events to populate voice states in the cache.
+    for _ in 0..20 {
+        if saved
+            .iter()
+            .all(|(gid, _)| ctx.cache.guild(GuildId::new(*gid)).is_some())
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+
+    for (raw_gid, entry) in saved {
+        let guild = GuildId::new(raw_gid);
+        let vc = ChannelId::new(entry.voice_channel_id);
+        let listeners = non_bot_listeners(&ctx, guild, vc).unwrap_or(0);
+        if listeners == 0 {
+            let _ = db.delete_guild_queue(raw_gid);
+            continue;
+        }
+
+        guilds.set_volume(guild, entry.volume);
+        if let Some(tc) = entry.text_channel_id {
+            guilds.set_text_channel(guild, ChannelId::new(tc));
+        }
+
+        let call = match join_channel(
+            &songbird,
+            guild,
+            vc,
+            ctx.http.clone(),
+            ctx.cache.clone(),
+            guilds.clone(),
+            subsonic.clone(),
+            teal.clone(),
+        )
+        .await
+        {
+            Ok(c) => c,
+            Err(e) => {
+                tracing::warn!(guild = %guild, "couldn't rejoin saved VC {vc}: {e:#}");
+                continue;
+            }
+        };
+
+        if !entry.songs.is_empty() {
+            let count = entry.songs.len();
+            let handles = enqueue(&call, entry.songs, &subsonic, &http, entry.volume, false).await;
+            if let Some(first) = handles.first() {
+                guilds.mark_announced(guild, first.uuid());
+                if entry.position_secs > 0
+                    && let Err(e) = first.seek(Duration::from_secs(entry.position_secs)).result()
+                {
+                    tracing::debug!(guild = %guild, "couldn't seek restored track: {e:?}");
+                }
+            }
+            if entry.paused {
+                let _ = call.lock().await.queue().pause();
+            }
+            tracing::info!(
+                guild = %guild,
+                vc = %vc,
+                songs = count,
+                pos = entry.position_secs,
+                paused = entry.paused,
+                "restored persisted queue"
+            );
+        }
+        guilds.notify(guild);
+    }
 }
 
 /// Builds the embed for one song, with its cover attached when available.

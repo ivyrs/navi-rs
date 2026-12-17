@@ -37,7 +37,7 @@ async fn main() -> anyhow::Result<()> {
 
     let db = SqliteStore::open(&config.database_path)?;
     let teal = Arc::new(TealClient::new(
-        db,
+        db.clone(),
         http.clone(),
         subsonic.clone(),
         config.public_url.clone(),
@@ -56,6 +56,9 @@ async fn main() -> anyhow::Result<()> {
     let web_http = http.clone();
     let web_guilds = guilds.clone();
     let web_teal = teal.clone();
+    let setup_db = db.clone();
+    let shutdown_db = db.clone();
+    let shutdown_guilds = guilds.clone();
 
     let framework = poise::Framework::builder()
         .options(poise::FrameworkOptions {
@@ -78,6 +81,26 @@ async fn main() -> anyhow::Result<()> {
                     }
                 }
                 tracing::info!("connected to Discord as {}", ready.user.name);
+                if let Some(sb) = songbird::get(ctx).await {
+                    let restore_ctx = ctx.clone();
+                    let restore_guilds = guilds.clone();
+                    let restore_subsonic = subsonic.clone();
+                    let restore_http = http.clone();
+                    let restore_teal = teal.clone();
+                    let restore_db = setup_db.clone();
+                    tokio::spawn(async move {
+                        navi_rs::player::restore_guild_queues(
+                            restore_ctx,
+                            sb,
+                            restore_guilds,
+                            restore_subsonic,
+                            restore_http,
+                            restore_teal,
+                            restore_db,
+                        )
+                        .await;
+                    });
+                }
                 Ok(Data {
                     subsonic,
                     http,
@@ -104,6 +127,9 @@ async fn main() -> anyhow::Result<()> {
         .cloned()
         .context("songbird missing from client data")?;
 
+    let shutdown_songbird = songbird.clone();
+    navi_rs::player::spawn_persistence_loop(songbird.clone(), web_guilds.clone(), db);
+
     let web_state = web::WebState {
         subsonic: web_subsonic,
         http: web_http,
@@ -126,10 +152,22 @@ async fn main() -> anyhow::Result<()> {
 
     let shards = client.shard_manager.clone();
     tokio::spawn(async move {
-        if tokio::signal::ctrl_c().await.is_ok() {
-            tracing::info!("shutting down");
-            shards.shutdown_all().await;
+        let mut sigterm =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).ok();
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => {}
+            _ = async {
+                match sigterm.as_mut() {
+                    Some(s) => { s.recv().await; }
+                    None => std::future::pending::<()>().await,
+                }
+            } => {}
         }
+        tracing::info!("shutting down");
+        shutdown_guilds.begin_shutdown();
+        navi_rs::player::persist_active_queues(&shutdown_songbird, &shutdown_guilds, &shutdown_db)
+            .await;
+        shards.shutdown_all().await;
     });
 
     client.start().await.context("Discord client stopped")?;
