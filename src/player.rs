@@ -30,7 +30,7 @@ pub const EMBED_COLOUR: u32 = 0x3b82f6;
 #[derive(Debug)]
 struct GuildState {
     volume: f32,
-    /// Where "now playing" messages go: the channel of the last command.
+    /// Where "now playing" messages go: set on the first command and moved via `/move`.
     text_channel: Option<ChannelId>,
     /// The last track announced, so pause/resume doesn't announce again.
     last_announced: Option<Uuid>,
@@ -98,6 +98,12 @@ impl GuildStates {
         self.with(guild, |s| s.text_channel = Some(channel));
     }
 
+    pub fn set_text_channel_if_unset(&self, guild: GuildId, channel: ChannelId) {
+        self.with(guild, |s| {
+            s.text_channel.get_or_insert(channel);
+        });
+    }
+
     /// Records `track` as announced; false if it already was.
     pub fn mark_announced(&self, guild: GuildId, track: Uuid) -> bool {
         self.with(guild, |s| s.last_announced.replace(track) != Some(track))
@@ -146,6 +152,7 @@ impl GuildStates {
 
     pub fn forget(&self, guild: GuildId) {
         self.with(guild, |s| {
+            s.text_channel = None;
             s.last_announced = None;
             s.paused_by_idle = false;
             if let Some(prev) = s.idle_task.take() {
@@ -590,5 +597,29 @@ mod tests {
         states.forget(guild);
         assert!(!states.take_paused_by_idle(guild));
         assert!(!states.has_idle_task(guild));
+    }
+
+    #[test]
+    fn text_channel_is_sticky_until_moved_or_forgotten() {
+        let states = GuildStates::new(1.0, true);
+        let guild = GuildId::new(9);
+        let ch1 = ChannelId::new(100);
+        let ch2 = ChannelId::new(200);
+        let ch3 = ChannelId::new(300);
+
+        states.set_text_channel_if_unset(guild, ch1);
+        assert_eq!(states.text_channel(guild), Some(ch1));
+
+        // Subsequent commands do not overwrite the sticky channel.
+        states.set_text_channel_if_unset(guild, ch2);
+        assert_eq!(states.text_channel(guild), Some(ch1));
+
+        // Explicit /move updates it.
+        states.set_text_channel(guild, ch3);
+        assert_eq!(states.text_channel(guild), Some(ch3));
+
+        // Leaving clears it for the next session.
+        states.forget(guild);
+        assert_eq!(states.text_channel(guild), None);
     }
 }

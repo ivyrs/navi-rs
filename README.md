@@ -16,6 +16,7 @@ The bot talks to Navidrome through the Subsonic API, so it should also work with
 | `/search <query>` | List matching artists, albums and songs. |
 | `/queue [page]` | Show the queue. |
 | `/nowplaying` | Show the current song with its cover and progress. |
+| `/move [channel]` | Move "Now playing" announcements to the current (or chosen) channel. |
 | `/skip [count]`, `/pause`, `/resume` | Playback controls. |
 | `/stop` | Stop and clear the queue. |
 | `/shuffle` | Shuffle the upcoming songs. |
@@ -27,7 +28,7 @@ The bot talks to Navidrome through the Subsonic API, so it should also work with
 | `/tealfm toggle` | Pause or resume `teal.fm` scrobbling without unlinking. |
 | `/tealfm unlink` | Unlink your `teal.fm` / ATProto account. |
 
-Anything that plays music joins your voice channel first, so you don't need `/join`. When a song starts, the bot posts a "Now playing" card in the channel where it was last used (turn this off with `ANNOUNCE_TRACKS=false`).
+Anything that plays music joins your voice channel first, so you don't need `/join`. When a song starts, the bot posts a "Now playing" card in the channel where it was first used until moved with `/move` (turn this off with `ANNOUNCE_TRACKS=false`).
 
 ## Discord Activity
 

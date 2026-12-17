@@ -394,7 +394,7 @@ async fn join_voice(
         .parse::<u64>()
         .map(ChannelId::new)
         .map_err(|_| ApiError::bad_request("channel_id must be a numeric Discord ID"))?;
-    state.guilds.set_text_channel(guild, channel);
+    state.guilds.set_text_channel_if_unset(guild, channel);
     player::join_channel(
         &state.songbird,
         guild,

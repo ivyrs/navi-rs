@@ -6,8 +6,8 @@ use anyhow::{Context as _, anyhow, bail};
 use poise::{
     CreateReply,
     serenity_prelude::{
-        AutocompleteChoice, ChannelId, CreateAutocompleteResponse, CreateEmbed, CreateEmbedFooter,
-        GuildId,
+        AutocompleteChoice, ChannelId, CreateAttachment, CreateAutocompleteResponse, CreateEmbed,
+        CreateEmbedFooter, CreateMessage, GuildId,
     },
 };
 use rand::seq::SliceRandom;
@@ -35,6 +35,7 @@ pub fn all() -> Vec<poise::Command<Data, Error>> {
         search(),
         queue(),
         nowplaying(),
+        move_channel(),
         skip(),
         pause(),
         resume(),
@@ -74,7 +75,9 @@ async fn connected_call(ctx: Context<'_>) -> Result<Arc<Mutex<Call>>, Error> {
     if let Some(call) = manager.get(guild)
         && call.lock().await.current_channel().is_some()
     {
-        ctx.data().guilds.set_text_channel(guild, ctx.channel_id());
+        ctx.data()
+            .guilds
+            .set_text_channel_if_unset(guild, ctx.channel_id());
         return Ok(call);
     }
     bail!("I'm not in a voice channel. Use `/play` or `/join` first.")
@@ -85,7 +88,8 @@ async fn join_author(ctx: Context<'_>) -> Result<Arc<Mutex<Call>>, Error> {
     let guild = guild_id(ctx)?;
     let manager = songbird(ctx).await?;
     let data = ctx.data();
-    data.guilds.set_text_channel(guild, ctx.channel_id());
+    data.guilds
+        .set_text_channel_if_unset(guild, ctx.channel_id());
 
     let channel = author_voice_channel(ctx).context("Join a voice channel first.")?;
     player::join_channel(
@@ -546,12 +550,12 @@ pub async fn queue(
     Ok(())
 }
 
-/// Show the song that's playing
-#[poise::command(slash_command, guild_only, rename = "nowplaying")]
-pub async fn nowplaying(ctx: Context<'_>) -> CommandResult {
-    let call = connected_call(ctx).await?;
-    let track = current_track(&call).await?;
-    let song = song_of(&track);
+/// Builds the "Now playing" (or "Paused") embed and cover attachment for a track.
+async fn nowplaying_embed(
+    subsonic: &crate::subsonic::Subsonic,
+    track: &TrackHandle,
+) -> (CreateEmbed, Option<CreateAttachment>) {
+    let song = song_of(track);
     let info = track.get_info().await.ok();
     let position = info
         .as_ref()
@@ -561,7 +565,7 @@ pub async fn nowplaying(ctx: Context<'_>) -> CommandResult {
     let paused = info.is_some_and(|i| i.playing == songbird::tracks::PlayMode::Pause);
 
     let (mut embed, cover) = player::song_embed(
-        &ctx.data().subsonic,
+        subsonic,
         &song,
         if paused { "Paused" } else { "Now playing" },
     )
@@ -578,11 +582,59 @@ pub async fn nowplaying(ctx: Context<'_>) -> CommandResult {
             false,
         );
     }
+    (embed, cover)
+}
+
+/// Show the song that's playing
+#[poise::command(slash_command, guild_only, rename = "nowplaying")]
+pub async fn nowplaying(ctx: Context<'_>) -> CommandResult {
+    let call = connected_call(ctx).await?;
+    let track = current_track(&call).await?;
+    let (embed, cover) = nowplaying_embed(&ctx.data().subsonic, &track).await;
     let mut reply = CreateReply::default().embed(embed);
     if let Some(cover) = cover {
         reply = reply.attachment(cover);
     }
     ctx.send(reply).await?;
+    Ok(())
+}
+
+/// Move "now playing" announcements to this channel (or another channel)
+#[poise::command(slash_command, guild_only, rename = "move")]
+pub async fn move_channel(
+    ctx: Context<'_>,
+    #[description = "Channel to move announcements to (defaults to this channel)"]
+    #[channel_types("Text", "Voice", "PublicThread", "PrivateThread", "News")]
+    channel: Option<ChannelId>,
+) -> CommandResult {
+    let guild = guild_id(ctx)?;
+    let call = connected_call(ctx).await?;
+    let target = channel.unwrap_or_else(|| ctx.channel_id());
+    ctx.data().guilds.set_text_channel(guild, target);
+
+    let notice = format!("📌 Moved now-playing announcements to <#{target}>.");
+    let current = call.lock().await.queue().current();
+    if let Some(track) = current {
+        let (embed, cover) = nowplaying_embed(&ctx.data().subsonic, &track).await;
+        if target == ctx.channel_id() {
+            let mut reply = CreateReply::default().content(notice).embed(embed);
+            if let Some(cover) = cover {
+                reply = reply.attachment(cover);
+            }
+            ctx.send(reply).await?;
+        } else {
+            let mut msg = CreateMessage::new().embed(embed);
+            if let Some(cover) = cover {
+                msg = msg.add_file(cover);
+            }
+            if let Err(e) = target.send_message(ctx.serenity_context(), msg).await {
+                bail!("Moved announcements to <#{target}>, but couldn't post there: {e}");
+            }
+            ctx.say(notice).await?;
+        }
+    } else {
+        ctx.say(notice).await?;
+    }
     Ok(())
 }
 
