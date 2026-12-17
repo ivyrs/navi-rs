@@ -7,7 +7,7 @@ use poise::{
     CreateReply,
     serenity_prelude::{
         AutocompleteChoice, ChannelId, CreateAttachment, CreateAutocompleteResponse, CreateEmbed,
-        CreateEmbedFooter, CreateMessage, GuildId,
+        CreateEmbedFooter, GuildId,
     },
 };
 use rand::seq::SliceRandom;
@@ -121,7 +121,7 @@ async fn queue_songs(
     let queued_before = call.lock().await.queue().len();
     let count = songs.len();
     let first = songs[0].clone();
-    let handles = player::enqueue(
+    player::enqueue(
         &call,
         songs,
         &data.subsonic,
@@ -131,28 +131,6 @@ async fn queue_songs(
     )
     .await;
     data.guilds.notify(guild);
-
-    // Starting from an empty queue: show the now-playing card as the reply,
-    // unless the track's own announcement got there first.
-    if queued_before == 0
-        && data.guilds.announce
-        && data.guilds.mark_announced(guild, handles[0].uuid())
-    {
-        let (embed, cover) = player::song_embed(&data.subsonic, &first, "Now playing").await;
-        let embed = if count > 1 {
-            embed.footer(CreateEmbedFooter::new(format!(
-                "Queued {what} ({count} songs)"
-            )))
-        } else {
-            embed
-        };
-        let mut reply = CreateReply::default().embed(embed);
-        if let Some(cover) = cover {
-            reply = reply.attachment(cover);
-        }
-        ctx.send(reply).await?;
-        return Ok(());
-    }
 
     let message = match (count, queued_before, next) {
         (1, 0, _) => format!("▶️ Playing {}", song_line(&first)),
@@ -612,28 +590,25 @@ pub async fn move_channel(
     let target = channel.unwrap_or_else(|| ctx.channel_id());
     ctx.data().guilds.set_text_channel(guild, target);
 
-    let notice = format!("📌 Moved now-playing announcements to <#{target}>.");
+    ctx.say(format!("📌 Moved now-playing announcements to <#{target}>."))
+        .await?;
+
     let current = call.lock().await.queue().current();
     if let Some(track) = current {
-        let (embed, cover) = nowplaying_embed(&ctx.data().subsonic, &track).await;
-        if target == ctx.channel_id() {
-            let mut reply = CreateReply::default().content(notice).embed(embed);
-            if let Some(cover) = cover {
-                reply = reply.attachment(cover);
-            }
-            ctx.send(reply).await?;
-        } else {
-            let mut msg = CreateMessage::new().embed(embed);
-            if let Some(cover) = cover {
-                msg = msg.add_file(cover);
-            }
-            if let Err(e) = target.send_message(ctx.serenity_context(), msg).await {
-                bail!("Moved announcements to <#{target}>, but couldn't post there: {e}");
-            }
-            ctx.say(notice).await?;
-        }
-    } else {
-        ctx.say(notice).await?;
+        let paused = track
+            .get_info()
+            .await
+            .is_ok_and(|i| i.playing == songbird::tracks::PlayMode::Pause);
+        let song = song_of(&track);
+        player::upsert_now_playing_card(
+            &ctx.serenity_context().http,
+            &ctx.data().guilds,
+            &ctx.data().subsonic,
+            guild,
+            &song,
+            paused,
+        )
+        .await;
     }
     Ok(())
 }
@@ -670,10 +645,22 @@ pub async fn skip(
 /// Pause playback
 #[poise::command(slash_command, guild_only)]
 pub async fn pause(ctx: Context<'_>) -> CommandResult {
+    let guild = guild_id(ctx)?;
     let call = connected_call(ctx).await?;
-    current_track(&call).await?;
+    let track = current_track(&call).await?;
     call.lock().await.queue().pause()?;
-    ctx.data().guilds.set_paused_by_idle(guild_id(ctx)?, false);
+    ctx.data().guilds.set_paused_by_idle(guild, false);
+    ctx.data().guilds.notify(guild);
+    let song = song_of(&track);
+    player::upsert_now_playing_card(
+        &ctx.serenity_context().http,
+        &ctx.data().guilds,
+        &ctx.data().subsonic,
+        guild,
+        &song,
+        true,
+    )
+    .await;
     ctx.say("⏸️ Paused.").await?;
     Ok(())
 }
@@ -681,10 +668,22 @@ pub async fn pause(ctx: Context<'_>) -> CommandResult {
 /// Resume playback
 #[poise::command(slash_command, guild_only)]
 pub async fn resume(ctx: Context<'_>) -> CommandResult {
+    let guild = guild_id(ctx)?;
     let call = connected_call(ctx).await?;
-    current_track(&call).await?;
+    let track = current_track(&call).await?;
     call.lock().await.queue().resume()?;
-    ctx.data().guilds.set_paused_by_idle(guild_id(ctx)?, false);
+    ctx.data().guilds.set_paused_by_idle(guild, false);
+    ctx.data().guilds.notify(guild);
+    let song = song_of(&track);
+    player::upsert_now_playing_card(
+        &ctx.serenity_context().http,
+        &ctx.data().guilds,
+        &ctx.data().subsonic,
+        guild,
+        &song,
+        false,
+    )
+    .await;
     ctx.say("▶️ Resumed.").await?;
     Ok(())
 }
@@ -692,9 +691,13 @@ pub async fn resume(ctx: Context<'_>) -> CommandResult {
 /// Stop playback and clear the queue
 #[poise::command(slash_command, guild_only)]
 pub async fn stop(ctx: Context<'_>) -> CommandResult {
+    let guild = guild_id(ctx)?;
     let call = connected_call(ctx).await?;
     call.lock().await.queue().stop();
-    ctx.data().guilds.forget(guild_id(ctx)?);
+    player::clear_now_playing_buttons(&ctx.serenity_context().http, &ctx.data().guilds, guild)
+        .await;
+    ctx.data().guilds.forget(guild);
+    ctx.data().guilds.notify(guild);
     ctx.say("⏹️ Stopped and cleared the queue.").await?;
     Ok(())
 }
@@ -778,6 +781,8 @@ pub async fn join(ctx: Context<'_>) -> CommandResult {
 pub async fn leave(ctx: Context<'_>) -> CommandResult {
     let guild = guild_id(ctx)?;
     let manager = songbird(ctx).await?;
+    player::clear_now_playing_buttons(&ctx.serenity_context().http, &ctx.data().guilds, guild)
+        .await;
     if !player::leave_guild(&manager, &ctx.data().guilds, guild)
         .await
         .context("couldn't leave the voice channel")?

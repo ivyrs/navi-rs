@@ -28,6 +28,8 @@ pub const QUEUE_RETENTION_MAX_AGE_SECS: i64 = 3600;
 pub struct PersistedGuildQueue {
     pub voice_channel_id: u64,
     pub text_channel_id: Option<u64>,
+    #[serde(default)]
+    pub now_playing_message: Option<(u64, u64)>,
     pub volume: f32,
     pub paused: bool,
     pub position_secs: u64,
@@ -424,6 +426,7 @@ mod tests {
         let queue = PersistedGuildQueue {
             voice_channel_id: 111,
             text_channel_id: Some(222),
+            now_playing_message: Some((222, 333)),
             volume: 0.75,
             paused: true,
             position_secs: 42,
@@ -458,6 +461,7 @@ mod tests {
         let queue = PersistedGuildQueue {
             voice_channel_id: 111,
             text_channel_id: None,
+            now_playing_message: None,
             volume: 1.0,
             paused: false,
             position_secs: 0,

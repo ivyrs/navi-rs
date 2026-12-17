@@ -12,7 +12,9 @@ use std::{
 use anyhow::Context as _;
 use async_trait::async_trait;
 use poise::serenity_prelude::{
-    self as serenity, ChannelId, CreateAttachment, CreateEmbed, CreateMessage, GuildId, VoiceState,
+    self as serenity, ButtonStyle, ChannelId, CreateActionRow, CreateAttachment, CreateButton,
+    CreateEmbed, CreateInteractionResponse, CreateInteractionResponseMessage, CreateMessage,
+    EditAttachments, EditMessage, GuildId, Interaction, MessageId, VoiceState,
 };
 use songbird::{
     Call, Event, EventContext, EventHandler, TrackEvent,
@@ -40,6 +42,8 @@ struct GuildState {
     volume: f32,
     /// Where "now playing" messages go: set on the first command and moved via `/move`.
     text_channel: Option<ChannelId>,
+    /// Persistent "Now playing" card message `(channel_id, message_id)` edited in-place.
+    now_playing_message: Option<(ChannelId, MessageId)>,
     /// The last track announced, so pause/resume doesn't announce again.
     last_announced: Option<Uuid>,
     /// Whether playback was paused automatically because the channel emptied.
@@ -97,6 +101,7 @@ impl GuildStates {
         let state = map.entry(guild).or_insert_with(|| GuildState {
             volume: self.default_volume,
             text_channel: None,
+            now_playing_message: None,
             last_announced: None,
             paused_by_idle: false,
             idle_task: None,
@@ -125,6 +130,22 @@ impl GuildStates {
         self.with(guild, |s| {
             s.text_channel.get_or_insert(channel);
         });
+    }
+
+    pub fn now_playing_message(&self, guild: GuildId) -> Option<(ChannelId, MessageId)> {
+        self.with(guild, |s| s.now_playing_message)
+    }
+
+    pub fn set_now_playing_message(
+        &self,
+        guild: GuildId,
+        message: Option<(ChannelId, MessageId)>,
+    ) {
+        self.with(guild, |s| s.now_playing_message = message);
+    }
+
+    pub fn take_now_playing_message(&self, guild: GuildId) -> Option<(ChannelId, MessageId)> {
+        self.with(guild, |s| s.now_playing_message.take())
     }
 
     /// Records `track` as announced; false if it already was.
@@ -176,6 +197,7 @@ impl GuildStates {
     pub fn forget(&self, guild: GuildId) {
         self.with(guild, |s| {
             s.text_channel = None;
+            s.now_playing_message = None;
             s.last_announced = None;
             s.paused_by_idle = false;
             if let Some(prev) = s.idle_task.take() {
@@ -303,6 +325,9 @@ pub async fn snapshot_guild_queue(
     Some(PersistedGuildQueue {
         voice_channel_id: vc_id,
         text_channel_id: guilds.text_channel(guild).map(|c| c.get()),
+        now_playing_message: guilds
+            .now_playing_message(guild)
+            .map(|(ch, msg)| (ch.get(), msg.get())),
         volume: guilds.volume(guild),
         paused,
         position_secs,
@@ -419,6 +444,9 @@ pub async fn restore_guild_queues(
         if let Some(tc) = entry.text_channel_id {
             guilds.set_text_channel(guild, ChannelId::new(tc));
         }
+        if let Some((ch, msg)) = entry.now_playing_message {
+            guilds.set_now_playing_message(guild, Some((ChannelId::new(ch), MessageId::new(msg))));
+        }
 
         let call = match join_channel(
             &songbird,
@@ -463,6 +491,92 @@ pub async fn restore_guild_queues(
             );
         }
         guilds.notify(guild);
+    }
+}
+
+pub const BTN_PAUSE: &str = "np:pause";
+pub const BTN_SKIP: &str = "np:skip";
+pub const BTN_RESTART: &str = "np:restart";
+
+pub fn now_playing_components(paused: bool) -> Vec<CreateActionRow> {
+    let pause_btn = CreateButton::new(BTN_PAUSE)
+        .label(if paused { "Resume" } else { "Pause" })
+        .style(if paused {
+            ButtonStyle::Primary
+        } else {
+            ButtonStyle::Secondary
+        });
+    let skip_btn = CreateButton::new(BTN_SKIP)
+        .label("Skip")
+        .style(ButtonStyle::Secondary);
+    let restart_btn = CreateButton::new(BTN_RESTART)
+        .label("Restart")
+        .style(ButtonStyle::Secondary);
+    vec![CreateActionRow::Buttons(vec![
+        pause_btn,
+        skip_btn,
+        restart_btn,
+    ])]
+}
+
+/// Creates or edits the persistent "Now playing" card in the guild's sticky text channel.
+pub async fn upsert_now_playing_card(
+    http: &serenity::Http,
+    guilds: &GuildStates,
+    subsonic: &Subsonic,
+    guild: GuildId,
+    song: &Song,
+    paused: bool,
+) {
+    let Some(channel) = guilds.text_channel(guild) else {
+        return;
+    };
+    let heading = if paused { "Paused" } else { "Now playing" };
+    let (embed, cover) = song_embed(subsonic, song, heading).await;
+    let components = now_playing_components(paused);
+
+    if let Some((old_ch, old_msg)) = guilds.now_playing_message(guild) {
+        if old_ch == channel {
+            let mut attachments = EditAttachments::new();
+            if let Some(c) = cover.clone() {
+                attachments = attachments.add(c);
+            }
+            let edit = EditMessage::new()
+                .embed(embed.clone())
+                .components(components.clone())
+                .attachments(attachments);
+            match channel.edit_message(http, old_msg, edit).await {
+                Ok(_) => return,
+                Err(e) => tracing::debug!(guild = %guild, "couldn't edit now-playing card, sending new: {e}"),
+            }
+        } else {
+            let _ = old_ch.delete_message(http, old_msg).await;
+            guilds.set_now_playing_message(guild, None);
+        }
+    }
+
+    let mut message = CreateMessage::new().embed(embed).components(components);
+    if let Some(c) = cover {
+        message = message.add_file(c);
+    }
+    match channel.send_message(http, message).await {
+        Ok(sent) => guilds.set_now_playing_message(guild, Some((channel, sent.id))),
+        Err(e) => tracing::warn!("couldn't post now-playing card to {channel}: {e}"),
+    }
+}
+
+/// Removes action buttons from the persistent "Now playing" card when playback stops.
+pub async fn clear_now_playing_buttons(
+    http: &serenity::Http,
+    guilds: &GuildStates,
+    guild: GuildId,
+) {
+    let Some((ch, msg_id)) = guilds.take_now_playing_message(guild) else {
+        return;
+    };
+    let edit = EditMessage::new().components(Vec::new());
+    if let Err(e) = ch.edit_message(http, msg_id, edit).await {
+        tracing::debug!(guild = %guild, "couldn't clear now-playing buttons: {e}");
     }
 }
 
@@ -603,12 +717,7 @@ impl EventHandler for Announce {
                 continue;
             }
             tracing::info!(guild = %n.guild, "now playing {} ({})", song.title, song.id);
-            let (embed, cover) = song_embed(&n.subsonic, &song, "Now playing").await;
-            let mut message = CreateMessage::new().embed(embed);
-            if let Some(cover) = cover {
-                message = message.add_file(cover);
-            }
-            n.send(message).await;
+            upsert_now_playing_card(&n.http, &n.guilds, &n.subsonic, n.guild, &song, false).await;
         }
         None
     }
@@ -764,6 +873,7 @@ impl serenity::EventHandler for IdleWatcher {
                 return;
             }
             let text_channel = guilds.text_channel(guild_id);
+            clear_now_playing_buttons(&http, &guilds, guild_id).await;
             match leave_guild(&manager, &guilds, guild_id).await {
                 Ok(true) => {
                     tracing::info!(guild = %guild_id, "left voice channel due to inactivity");
@@ -782,6 +892,117 @@ impl serenity::EventHandler for IdleWatcher {
             }
         });
         self.guilds.set_idle_task(guild_id, task.abort_handle());
+    }
+}
+
+/// Handles button interactions (`Pause`/`Resume`, `Skip`, `Restart`) on the persistent card.
+pub struct InteractionHandler {
+    guilds: Arc<GuildStates>,
+    subsonic: Subsonic,
+}
+
+impl InteractionHandler {
+    pub fn new(guilds: Arc<GuildStates>, subsonic: Subsonic) -> Self {
+        Self { guilds, subsonic }
+    }
+}
+
+#[async_trait]
+impl serenity::EventHandler for InteractionHandler {
+    async fn interaction_create(&self, ctx: serenity::Context, interaction: Interaction) {
+        let Interaction::Component(mci) = interaction else {
+            return;
+        };
+        let id = mci.data.custom_id.as_str();
+        if !matches!(id, BTN_PAUSE | BTN_SKIP | BTN_RESTART) {
+            return;
+        }
+        let Some(guild) = mci.guild_id else {
+            return;
+        };
+
+        let Some(manager) = songbird::get(&ctx).await else {
+            return;
+        };
+        let Some(call) = manager.get(guild) else {
+            let _ = mci
+                .create_response(
+                    &ctx.http,
+                    CreateInteractionResponse::Message(
+                        CreateInteractionResponseMessage::new()
+                            .content("Nothing is playing right now.")
+                            .ephemeral(true),
+                    ),
+                )
+                .await;
+            return;
+        };
+
+        let bot_vc = call.lock().await.current_channel().map(|c| ChannelId::new(c.0.get()));
+        let user_vc = ctx.cache.guild(guild).and_then(|g| {
+            g.voice_states
+                .get(&mci.user.id)
+                .and_then(|vs| vs.channel_id)
+        });
+        if bot_vc.is_none() || bot_vc != user_vc {
+            let _ = mci
+                .create_response(
+                    &ctx.http,
+                    CreateInteractionResponse::Message(
+                        CreateInteractionResponseMessage::new()
+                            .content("Join my voice channel to use playback controls.")
+                            .ephemeral(true),
+                    ),
+                )
+                .await;
+            return;
+        }
+
+        let _ = mci.defer(&ctx.http).await;
+
+        match id {
+            BTN_PAUSE => {
+                let current = call.lock().await.queue().current();
+                if let Some(track) = current {
+                    let was_paused = track
+                        .get_info()
+                        .await
+                        .is_ok_and(|i| i.playing == PlayMode::Pause);
+                    let res = if was_paused {
+                        call.lock().await.queue().resume()
+                    } else {
+                        call.lock().await.queue().pause()
+                    };
+                    if res.is_ok() {
+                        self.guilds.set_paused_by_idle(guild, false);
+                        self.guilds.notify(guild);
+                        let song = song_of(&track);
+                        upsert_now_playing_card(
+                            &ctx.http,
+                            &self.guilds,
+                            &self.subsonic,
+                            guild,
+                            &song,
+                            !was_paused,
+                        )
+                        .await;
+                    }
+                }
+            }
+            BTN_SKIP => {
+                if call.lock().await.queue().skip().is_ok() {
+                    self.guilds.notify(guild);
+                }
+            }
+            BTN_RESTART => {
+                let current = call.lock().await.queue().current();
+                if let Some(track) = current {
+                    let _ = track.seek(Duration::ZERO).result();
+                    self.guilds.notify(guild);
+                }
+            }
+            _ => {}
+        }
     }
 }
 
@@ -834,5 +1055,36 @@ mod tests {
         // Leaving clears it for the next session.
         states.forget(guild);
         assert_eq!(states.text_channel(guild), None);
+    }
+
+    #[test]
+    fn now_playing_message_round_trips_and_forgets() {
+        let states = GuildStates::new(1.0, true);
+        let guild = GuildId::new(11);
+        let pair = (ChannelId::new(10), MessageId::new(20));
+
+        assert_eq!(states.now_playing_message(guild), None);
+        states.set_now_playing_message(guild, Some(pair));
+        assert_eq!(states.now_playing_message(guild), Some(pair));
+        assert_eq!(states.take_now_playing_message(guild), Some(pair));
+        assert_eq!(states.now_playing_message(guild), None);
+
+        states.set_now_playing_message(guild, Some(pair));
+        states.forget(guild);
+        assert_eq!(states.now_playing_message(guild), None);
+    }
+
+    #[test]
+    fn now_playing_components_reflect_paused_state() {
+        let playing = serde_json::to_value(now_playing_components(false)).unwrap();
+        let paused = serde_json::to_value(now_playing_components(true)).unwrap();
+
+        assert_eq!(playing[0]["components"][0]["custom_id"], BTN_PAUSE);
+        assert_eq!(playing[0]["components"][0]["label"], "Pause");
+        assert_eq!(playing[0]["components"][1]["custom_id"], BTN_SKIP);
+        assert_eq!(playing[0]["components"][2]["custom_id"], BTN_RESTART);
+
+        assert_eq!(paused[0]["components"][0]["custom_id"], BTN_PAUSE);
+        assert_eq!(paused[0]["components"][0]["label"], "Resume");
     }
 }

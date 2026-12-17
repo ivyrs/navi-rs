@@ -49,6 +49,8 @@ async fn main() -> anyhow::Result<()> {
         config.announce_tracks,
     ));
     let idle_watcher = navi_rs::player::IdleWatcher::new(guilds.clone(), config.idle_leave);
+    let interaction_handler =
+        navi_rs::player::InteractionHandler::new(guilds.clone(), subsonic.clone());
     let guild_id = config.guild_id;
     let app_id = Arc::new(OnceLock::new());
     let app_id_setup = app_id.clone();
@@ -114,6 +116,7 @@ async fn main() -> anyhow::Result<()> {
     let intents = serenity::GatewayIntents::GUILDS | serenity::GatewayIntents::GUILD_VOICE_STATES;
     let mut client = serenity::ClientBuilder::new(&config.discord_token, intents)
         .event_handler(idle_watcher)
+        .event_handler(interaction_handler)
         .framework(framework)
         .register_songbird()
         .await
