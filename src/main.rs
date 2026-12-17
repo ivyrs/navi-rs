@@ -115,6 +115,8 @@ async fn main() -> anyhow::Result<()> {
         app_id,
         dev_guild_id: guild_id.map(|g| g.get()),
         oauth_secret: config.discord_oauth_secret.clone(),
+        public_url: config.public_url.clone(),
+        sessions: Arc::default(),
     };
     tokio::spawn(async move {
         if let Err(e) = web::serve(config.http_bind, web_state).await {

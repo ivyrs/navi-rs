@@ -15,6 +15,7 @@
         </div>
         <div class="topbar-right">
           <button id="btn-teal" class="pill-btn hidden" type="button">Link teal.fm</button>
+          <button id="btn-logout" class="pill-btn hidden" type="button">Sign out</button>
           <div id="status-pill" class="pill">Connecting…</div>
         </div>
       </header>
@@ -34,7 +35,21 @@
 
       <div id="error-banner" class="banner hidden"></div>
 
-      <main class="grid">
+      <section id="landing-card" class="card landing-card hidden">
+        <h2>Sign in with Discord</h2>
+        <p class="landing-copy">
+          navi-rs is restricted to Discord server members. Sign in with Discord to see your
+          current voice channel and control playback, or launch it directly as a Discord Activity.
+        </p>
+        <div class="landing-actions">
+          <a id="btn-discord-login" class="btn-primary" href="/auth/discord/login">
+            Sign in with Discord
+          </a>
+        </div>
+        <p id="landing-note" class="muted hidden"></p>
+      </section>
+
+      <main id="main-grid" class="grid hidden">
         <section class="card now-playing">
           <h2>Now Playing</h2>
           <div id="now-playing-body" class="empty">Nothing playing.</div>

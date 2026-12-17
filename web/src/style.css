@@ -98,6 +98,43 @@ body {
   font-size: 0.9rem;
 }
 
+.landing-card {
+  max-width: 520px;
+  margin: 48px auto;
+  text-align: center;
+  padding: 28px 24px;
+}
+
+.landing-card h2 {
+  margin-top: 0;
+  margin-bottom: 10px;
+}
+
+.landing-copy {
+  color: var(--muted);
+  margin: 0 0 20px;
+}
+
+.landing-actions {
+  display: flex;
+  justify-content: center;
+  margin-bottom: 12px;
+}
+
+.btn-primary {
+  display: inline-block;
+  background: var(--accent);
+  color: #fff;
+  text-decoration: none;
+  font-weight: 600;
+  padding: 10px 18px;
+  border-radius: 8px;
+}
+
+.btn-primary:hover {
+  background: var(--accent-hover);
+}
+
 .teal-bar {
   background: var(--surface);
   border: 1px solid var(--border);

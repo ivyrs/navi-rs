@@ -3,11 +3,16 @@ import { DiscordSDK } from "@discord/embedded-app-sdk";
 const els = {
   status: document.getElementById("status-pill"),
   btnTeal: document.getElementById("btn-teal"),
+  btnLogout: document.getElementById("btn-logout"),
   tealBar: document.getElementById("teal-bar"),
   tealForm: document.getElementById("teal-form"),
   tealHandle: document.getElementById("teal-handle"),
   tealCancel: document.getElementById("teal-cancel"),
   error: document.getElementById("error-banner"),
+  landingCard: document.getElementById("landing-card"),
+  btnDiscordLogin: document.getElementById("btn-discord-login"),
+  landingNote: document.getElementById("landing-note"),
+  mainGrid: document.getElementById("main-grid"),
   nowPlaying: document.getElementById("now-playing-body"),
   pipProgress: document.getElementById("pip-progress-fill"),
   pipNext: document.getElementById("pip-next"),
@@ -92,18 +97,49 @@ async function api(path, options = {}) {
   return data;
 }
 
+async function syncBrowserVoice(cfg) {
+  const me = await api("/api/me");
+  state.user = me.user;
+  if (me.voice) {
+    state.guildId = me.voice.guild_id;
+    state.channelId = me.voice.channel_id;
+    const vc = me.voice.channel_name ? `#${me.voice.channel_name}` : "VC";
+    els.status.textContent = `Discord: ${me.user.username} (${vc})`;
+  } else {
+    state.guildId = cfg.dev_guild_id || me.guilds[0]?.id || null;
+    state.channelId = null;
+    els.status.textContent = `Discord: ${me.user.username} (Not in VC)`;
+  }
+  els.status.classList.add("ok");
+  return me;
+}
+
 async function initSession() {
   const cfg = await api("/api/config");
+  state.cfg = cfg;
   const params = new URLSearchParams(window.location.search);
   const inDiscord = params.has("frame_id");
 
   if (!inDiscord) {
-    state.guildId = params.get("guild_id") || cfg.dev_guild_id;
-    els.status.textContent = state.guildId
-      ? `Browser Dev (${state.guildId})`
-      : "Browser Dev (no guild_id)";
-    if (state.guildId) els.status.classList.add("ok");
-    return;
+    try {
+      await syncBrowserVoice(cfg);
+      els.btnLogout.classList.remove("hidden");
+      els.landingCard.classList.add("hidden");
+      els.mainGrid.classList.remove("hidden");
+      await refreshTealStatus();
+      return true;
+    } catch {
+      els.mainGrid.classList.add("hidden");
+      els.landingCard.classList.remove("hidden");
+      els.status.textContent = "Sign in required";
+      if (!cfg.discord_oauth_enabled) {
+        els.btnDiscordLogin.classList.add("hidden");
+        els.landingNote.textContent =
+          "Browser sign-in is disabled (DISCORD_OAUTH_SECRET is not set). Open navi-rs from a Discord Activity.";
+        els.landingNote.classList.remove("hidden");
+      }
+      return false;
+    }
   }
 
   if (!cfg.client_id) {
@@ -133,7 +169,10 @@ async function initSession() {
   state.user = auth.user;
   els.status.textContent = `Discord: ${auth.user.username}`;
   els.status.classList.add("ok");
+  els.landingCard.classList.add("hidden");
+  els.mainGrid.classList.remove("hidden");
   await refreshTealStatus();
+  return true;
 }
 
 async function refreshTealStatus() {
@@ -556,21 +595,29 @@ els.btnPause.addEventListener("click", () =>
 els.btnSkip.addEventListener("click", () => queueAction("/api/queue/skip"));
 els.btnShuffle.addEventListener("click", () => queueAction("/api/queue/shuffle"));
 
+els.btnLogout.addEventListener("click", async () => {
+  await fetch("/auth/logout", { method: "POST" }).catch(() => {});
+  window.location.reload();
+});
+
+async function refreshActiveSession() {
+  if (!state.sdk && state.user && state.cfg) {
+    await syncBrowserVoice(state.cfg).catch(() => {});
+  }
+  connectQueueWs();
+  refreshTealStatus();
+}
+
 (async () => {
   try {
-    await initSession();
+    const authenticated = await initSession();
+    if (!authenticated) return;
     connectQueueWs();
     setInterval(tickElapsed, 1000);
     document.addEventListener("visibilitychange", () => {
-      if (!document.hidden) {
-        connectQueueWs();
-        refreshTealStatus();
-      }
+      if (!document.hidden) refreshActiveSession();
     });
-    window.addEventListener("focus", () => {
-      connectQueueWs();
-      refreshTealStatus();
-    });
+    window.addEventListener("focus", refreshActiveSession);
   } catch (err) {
     showError(err.message);
     els.status.textContent = "Error";
