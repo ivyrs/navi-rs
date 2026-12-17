@@ -128,7 +128,8 @@ impl FromRequestParts<WebState> for AuthUser {
         parts: &mut axum::http::request::Parts,
         state: &WebState,
     ) -> Result<Self, Self::Rejection> {
-        let token = extract_session_token(&parts.headers);
+        let token = extract_session_token(&parts.headers)
+            .or_else(|| extract_query_token(parts.uri.query()));
         let session = token
             .as_deref()
             .and_then(|t| state.sessions.get_session(t))
@@ -137,6 +138,19 @@ impl FromRequestParts<WebState> for AuthUser {
             })?;
         Ok(Self(session))
     }
+}
+
+fn extract_query_token(query: Option<&str>) -> Option<String> {
+    let query = query?;
+    for pair in query.split('&') {
+        if let Some((k, v)) = pair.split_once('=')
+            && k == "token"
+            && !v.is_empty()
+        {
+            return Some(v.to_owned());
+        }
+    }
+    None
 }
 
 fn extract_session_token(headers: &HeaderMap) -> Option<String> {
@@ -377,6 +391,7 @@ struct TokenRequest {
 #[derive(Serialize)]
 struct TokenResponse {
     access_token: String,
+    session_token: String,
 }
 
 async fn exchange_token(
@@ -389,7 +404,10 @@ async fn exchange_token(
     let cookie = session_cookie(&state, &session_token, Some(SESSION_TTL.as_secs()));
     Ok((
         [(header::SET_COOKIE, cookie)],
-        Json(TokenResponse { access_token }),
+        Json(TokenResponse {
+            access_token,
+            session_token,
+        }),
     )
         .into_response())
 }
@@ -1204,5 +1222,10 @@ mod tests {
             extract_session_token(&bearer_headers).as_deref(),
             Some("tok456")
         );
+        assert_eq!(
+            extract_query_token(Some("guild_id=1&token=qtok789")).as_deref(),
+            Some("qtok789")
+        );
+        assert_eq!(extract_query_token(Some("guild_id=1")), None);
     }
 }

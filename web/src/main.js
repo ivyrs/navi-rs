@@ -39,6 +39,7 @@ let state = {
   lastQuery: "",
   searchFilter: "all",
   sdk: null,
+  sessionToken: null,
   teal: null,
   ws: null,
 };
@@ -60,11 +61,18 @@ function fmtDuration(secs) {
   return `${m}:${String(s).padStart(2, "0")}`;
 }
 
+function coverUrl(coverId) {
+  const base = `/api/cover/${encodeURIComponent(coverId)}`;
+  return state.sessionToken
+    ? `${base}?token=${encodeURIComponent(state.sessionToken)}`
+    : base;
+}
+
 function makeThumb(coverId, alt) {
   if (coverId) {
     const img = document.createElement("img");
     img.className = "thumb";
-    img.src = `/api/cover/${encodeURIComponent(coverId)}`;
+    img.src = coverUrl(coverId);
     img.alt = alt || "";
     img.loading = "lazy";
     return img;
@@ -86,9 +94,13 @@ function scoreMatch(text, query) {
 }
 
 async function api(path, options = {}) {
+  const headers = { "Content-Type": "application/json", ...options.headers };
+  if (state.sessionToken) {
+    headers.Authorization = `Bearer ${state.sessionToken}`;
+  }
   const res = await fetch(path, {
-    headers: { "Content-Type": "application/json", ...options.headers },
     ...options,
+    headers,
   });
   const data = await res.json().catch(() => ({}));
   if (!res.ok) {
@@ -160,10 +172,11 @@ async function initSession() {
     scope: ["identify"],
   });
 
-  const { access_token } = await api("/api/token", {
+  const { access_token, session_token } = await api("/api/token", {
     method: "POST",
     body: JSON.stringify({ code }),
   });
+  state.sessionToken = session_token;
 
   const auth = await sdk.commands.authenticate({ access_token });
   state.user = auth.user;
@@ -237,7 +250,7 @@ function renderQueue(q) {
     if (song.coverArt) {
       const img = document.createElement("img");
       img.className = "cover";
-      img.src = `/api/cover/${encodeURIComponent(song.coverArt)}`;
+      img.src = coverUrl(song.coverArt);
       img.alt = song.title;
       els.nowPlaying.appendChild(img);
     }
@@ -344,8 +357,11 @@ function connectQueueWs() {
     return;
   }
   const proto = window.location.protocol === "https:" ? "wss:" : "ws:";
+  const tokenParam = state.sessionToken
+    ? `&token=${encodeURIComponent(state.sessionToken)}`
+    : "";
   const ws = new WebSocket(
-    `${proto}//${window.location.host}/api/ws?guild_id=${encodeURIComponent(state.guildId)}`,
+    `${proto}//${window.location.host}/api/ws?guild_id=${encodeURIComponent(state.guildId)}${tokenParam}`,
   );
   state.ws = ws;
 
