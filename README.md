@@ -50,9 +50,10 @@ OAuth uses `private_key_jwt` with an ES256 P-256 keypair generated and persisted
 
 1. **Create the Discord bot.** In the [Developer Portal](https://discord.com/developers/applications), create an application, open **Bot**, and copy the token. No privileged intents are needed.
 2. **Invite it.** Under **OAuth2 → URL Generator**, tick the `bot` and `applications.commands` scopes and the *View Channels*, *Send Messages*, *Embed Links*, *Attach Files*, *Connect* and *Speak* permissions. Open the generated URL.
-3. **Enable the Activity & OAuth (optional).** If you want to use the Discord Activity:
-   - Under **OAuth2 → General**, copy the **Client Secret** into `DISCORD_OAUTH_SECRET` and add at least one **Redirect** URL (e.g. `https://your-bot-host.example.com`).
+3. **Enable the Activity & OAuth (optional).** If you want to use the Discord Activity or browser sign-in:
+   - Under **OAuth2 → General**, copy the **Client Secret** into `DISCORD_OAUTH_SECRET` and add the browser OAuth **Redirect** URL: `https://your-bot-host.example.com/auth/discord/callback` (or `http://localhost:3000/auth/discord/callback` for local testing).
    - Under **Activities → Settings**, enable Activities, and under **Activities → URL Mappings**, map `/` to your public HTTPS URL (e.g. `your-bot-host.example.com`).
+   - Opening the web URL outside Discord Activity shows a **Sign in with Discord** landing page; once signed in, the bot detects your current voice channel from Discord Gateway state and all `/api/*` endpoints require a valid Discord session.
 4. **Make a Navidrome user for the bot.** A normal (non-admin) user is enough. `/playlist` sees that user's playlists and public ones.
 5. **Configure.** Copy `.env.example` to `.env` and fill in `DISCORD_TOKEN`, `NAVIDROME_URL`, `NAVIDROME_USER` and `NAVIDROME_PASSWORD`. Set `GUILD_ID` while testing so commands appear right away; global commands can take a while to appear the first time. Set `DISCORD_OAUTH_SECRET` for the Activity and `PUBLIC_URL` for `teal.fm` ATProto OAuth.
 6. **Build the Activity UI and run it.**
@@ -80,8 +81,8 @@ OAuth uses `private_key_jwt` with an ES256 P-256 keypair generated and persisted
 | `ANNOUNCE_TRACKS` | `true` | Post a card when each song starts. |
 | `IDLE_LEAVE_MINUTES` | `5` | Pause when alone in voice, then leave and clear the queue after this many minutes (`0` disables). |
 | `HTTP_BIND` | `127.0.0.1:3000` | Bind address for the Activity HTTP/WebSocket and ATProto OAuth server. |
-| `DISCORD_OAUTH_SECRET` | unset | Discord OAuth2 client secret, required for authenticating users in the Activity. |
-| `PUBLIC_URL` | unset | Public HTTPS base URL used for ATProto/teal.fm OAuth client metadata and callback. |
+| `DISCORD_OAUTH_SECRET` | unset | Discord OAuth2 client secret, required for authenticating users in the Activity and browser sign-in. |
+| `PUBLIC_URL` | unset | Public HTTPS base URL used for Discord browser OAuth callback and ATProto/teal.fm OAuth client metadata/callback. |
 | `DATABASE_PATH` | `navi-bot.db` | SQLite database path for ATProto OAuth keys, sessions, and `teal.fm` user links. |
 | `SCROBBLE_SKIP_DEAFENED` | `true` | Skip deafened voice-channel listeners when scrobbling to `teal.fm`. |
 | `RUST_LOG` | `info,navi_rs=debug` | Log filter. |
