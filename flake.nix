@@ -12,7 +12,7 @@
       packages = forAllSystems (pkgs: let
         web = pkgs.buildNpmPackage {
           pname = "navi-rs-web";
-          version = "0.2.1";
+          version = "0.2.2";
           src = ./web;
           npmDeps = pkgs.importNpmLock { npmRoot = ./web; };
           npmConfigHook = pkgs.importNpmLock.npmConfigHook;
@@ -26,7 +26,7 @@
       in {
         default = pkgs.rustPlatform.buildRustPackage {
           pname = "navi-rs";
-          version = "0.2.1";
+          version = "0.2.2";
           src = ./.;
           cargoLock.lockFile = ./Cargo.lock;
           nativeBuildInputs = [ pkgs.pkg-config pkgs.cmake ];
