@@ -22,6 +22,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::subsonic::Song;
 
+pub const QUEUE_RETENTION_MAX_AGE_SECS: i64 = 3600;
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct PersistedGuildQueue {
     pub voice_channel_id: u64,
@@ -389,6 +391,13 @@ impl SqliteStore {
     }
 
     pub fn load_all_guild_queues(&self) -> Result<Vec<(u64, PersistedGuildQueue)>> {
+        let cutoff = chrono::Utc::now().timestamp() - QUEUE_RETENTION_MAX_AGE_SECS;
+        self.with_conn(|c| {
+            c.execute(
+                "DELETE FROM guild_queues WHERE updated_at < ?1",
+                params![cutoff],
+            )
+        })?;
         let rows = self.with_conn(|c| {
             let mut stmt = c.prepare("SELECT guild_id, data FROM guild_queues")?;
             let iter = stmt.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))?;
@@ -440,6 +449,30 @@ mod tests {
         assert_eq!(loaded, vec![(99, queue)]);
 
         store.delete_guild_queue(99).unwrap();
+        assert!(store.load_all_guild_queues().unwrap().is_empty());
+    }
+
+    #[test]
+    fn expired_guild_queues_are_pruned_on_load() {
+        let store = SqliteStore::open(Path::new(":memory:")).unwrap();
+        let queue = PersistedGuildQueue {
+            voice_channel_id: 111,
+            text_channel_id: None,
+            volume: 1.0,
+            paused: false,
+            position_secs: 0,
+            songs: Vec::new(),
+        };
+        store.save_guild_queue(55, &queue).unwrap();
+        let expired_at = chrono::Utc::now().timestamp() - QUEUE_RETENTION_MAX_AGE_SECS - 10;
+        store
+            .with_conn(|c| {
+                c.execute(
+                    "UPDATE guild_queues SET updated_at = ?1 WHERE guild_id = 55",
+                    params![expired_at],
+                )
+            })
+            .unwrap();
         assert!(store.load_all_guild_queues().unwrap().is_empty());
     }
 }
