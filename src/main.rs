@@ -72,15 +72,26 @@ async fn main() -> anyhow::Result<()> {
             Box::pin(async move {
                 let _ = app_id_setup.set(ready.application.id.get());
                 let commands = &framework.options().commands;
-                match guild_id {
-                    Some(guild) => {
-                        poise::builtins::register_in_guild(ctx, commands, guild).await?;
-                        tracing::info!("registered {} commands in guild {guild}", commands.len());
-                    }
-                    None => {
-                        poise::builtins::register_globally(ctx, commands).await?;
-                        tracing::info!("registered {} commands globally", commands.len());
-                    }
+                let reg_result = match guild_id {
+                    Some(guild) => poise::builtins::register_in_guild(ctx, commands, guild)
+                        .await
+                        .map(|()| format!("registered {} commands in guild {guild}", commands.len())),
+                    None => register_globally_preserving_entry_point(ctx, commands)
+                        .await
+                        .map(|preserved| {
+                            if preserved > 0 {
+                                format!(
+                                    "registered {} commands globally (preserved {preserved} entry point command(s))",
+                                    commands.len()
+                                )
+                            } else {
+                                format!("registered {} commands globally", commands.len())
+                            }
+                        }),
+                };
+                match reg_result {
+                    Ok(msg) => tracing::info!("{msg}"),
+                    Err(e) => tracing::error!("failed to register commands: {e}"),
                 }
                 tracing::info!("connected to Discord as {}", ready.user.name);
                 if let Some(sb) = songbird::get(ctx).await {
@@ -175,6 +186,54 @@ async fn main() -> anyhow::Result<()> {
 
     client.start().await.context("Discord client stopped")?;
     Ok(())
+}
+
+async fn register_globally_preserving_entry_point(
+    ctx: &serenity::Context,
+    commands: &[poise::Command<Data, Error>],
+) -> Result<usize, serenity::Error> {
+    let mut builders = poise::builtins::create_application_commands(commands);
+    let existing = serenity::Command::get_global_commands_with_localizations(ctx).await?;
+    let mut preserved = 0;
+
+    for cmd in existing {
+        if cmd.kind != serenity::CommandType::PrimaryEntryPoint {
+            continue;
+        }
+        let mut entry = serenity::CreateCommand::new(cmd.name)
+            .kind(serenity::CommandType::PrimaryEntryPoint)
+            .nsfw(cmd.nsfw);
+        if !cmd.description.is_empty() {
+            entry = entry.description(cmd.description);
+        }
+        if let Some(localizations) = cmd.name_localizations {
+            for (locale, value) in localizations {
+                entry = entry.name_localized(locale, value);
+            }
+        }
+        if let Some(localizations) = cmd.description_localizations {
+            for (locale, value) in localizations {
+                entry = entry.description_localized(locale, value);
+            }
+        }
+        if let Some(perms) = cmd.default_member_permissions {
+            entry = entry.default_member_permissions(perms);
+        }
+        if !cmd.integration_types.is_empty() {
+            entry = entry.integration_types(cmd.integration_types);
+        }
+        if let Some(contexts) = cmd.contexts {
+            entry = entry.contexts(contexts);
+        }
+        if let Some(handler) = cmd.handler {
+            entry = entry.handler(handler);
+        }
+        builders.push(entry);
+        preserved += 1;
+    }
+
+    serenity::Command::set_global_commands(ctx, builders).await?;
+    Ok(preserved)
 }
 
 async fn on_error(error: poise::FrameworkError<'_, Data, Error>) {
