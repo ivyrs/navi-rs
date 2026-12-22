@@ -28,6 +28,32 @@ use crate::{
 };
 
 const TEAL_SCOPES: &str = "atproto repo:fm.teal.feed.play repo:fm.teal.actor.status";
+const TID_ALPHABET: &[u8; 32] = b"234567abcdefghijklmnopqrstuvwxyz";
+
+/// Encodes a 64-bit ATProto TID: 53 bits of Unix microseconds + 10-bit clock id.
+/// Matches `navidrome-plugin-tealfm`'s `src/tid.rs` so retries and cross-client
+/// scrobbles for the same `(played_second, song.id)` land on the same `rkey`.
+fn tid_encode(micros: u64, clock_id: u16) -> String {
+    let value = ((micros & ((1 << 53) - 1)) << 10) | (clock_id as u64 & 0x3ff);
+    (0..13)
+        .map(|i| TID_ALPHABET[((value >> (5 * (12 - i))) & 0x1f) as usize] as char)
+        .collect()
+}
+
+/// Stable 10-bit FNV-1a id so distinct tracks starting in the same second don't collide.
+fn tid_clock_id(seed: &str) -> u16 {
+    let mut h: u32 = 0x811c9dc5;
+    for b in seed.bytes() {
+        h ^= b as u32;
+        h = h.wrapping_mul(0x01000193);
+    }
+    (h & 0x3ff) as u16
+}
+
+fn play_rkey(played_at: chrono::DateTime<chrono::Utc>, song_id: &str) -> String {
+    let micros = played_at.timestamp().max(0) as u64 * 1_000_000;
+    tid_encode(micros, tid_clock_id(song_id))
+}
 
 pub struct TealClient {
     pub db: SqliteStore,
@@ -70,16 +96,6 @@ impl XrpcResp for GenericJsonResp {
     const ENCODING: &'static str = "application/json";
     type Output<S: BosStr> = Value;
     type Err = GenericError;
-}
-
-#[derive(Serialize)]
-#[serde(transparent)]
-struct CreateRecordReq<'a>(&'a Value);
-
-impl XrpcRequest for CreateRecordReq<'_> {
-    const NSID: &'static str = "com.atproto.repo.createRecord";
-    const METHOD: XrpcMethod = XrpcMethod::Procedure("application/json");
-    type Response = GenericJsonResp;
 }
 
 #[derive(Serialize)]
@@ -294,7 +310,7 @@ impl TealClient {
         }
     }
 
-    async fn send_record(&self, link: &TealLink, put: bool, body: &Value) -> Result<()> {
+    async fn put_record(&self, link: &TealLink, body: &Value) -> Result<()> {
         let did = Did::new(link.did.as_str()).map_err(|e| anyhow::anyhow!("invalid DID: {e}"))?;
         let session = self
             .oauth
@@ -302,17 +318,10 @@ impl TealClient {
             .await
             .map_err(|e| anyhow::anyhow!("restoring ATProto session for {}: {e}", link.did))?;
 
-        let resp = if put {
-            session
-                .send(PutRecordReq(body))
-                .await
-                .map_err(|e| anyhow::anyhow!("ATProto putRecord failed: {e}"))?
-        } else {
-            session
-                .send(CreateRecordReq(body))
-                .await
-                .map_err(|e| anyhow::anyhow!("ATProto createRecord failed: {e}"))?
-        };
+        let resp = session
+            .send(PutRecordReq(body))
+            .await
+            .map_err(|e| anyhow::anyhow!("ATProto putRecord failed: {e}"))?;
         resp.into_output()
             .map_err(|e| anyhow::anyhow!("ATProto XRPC error: {e}"))?;
         Ok(())
@@ -343,7 +352,7 @@ impl TealClient {
                     "item": &meta,
                 }
             });
-            if let Err(e) = self.send_record(&link, true, &body).await {
+            if let Err(e) = self.put_record(&link, &body).await {
                 tracing::warn!(did = %link.did, "teal.fm status update failed: {e:#}");
             } else {
                 tracing::info!(did = %link.did, track = %song.title, "updated teal.fm status");
@@ -374,15 +383,17 @@ impl TealClient {
             );
         }
 
+        let rkey = play_rkey(played_at, &song.id);
         for link in links {
             let body = serde_json::json!({
                 "repo": link.did,
                 "collection": "fm.teal.feed.play",
+                "rkey": &rkey,
                 "record": &record,
             });
-            match self.send_record(&link, false, &body).await {
+            match self.put_record(&link, &body).await {
                 Ok(()) => {
-                    tracing::info!(did = %link.did, track = %song.title, "scrobbled to teal.fm");
+                    tracing::info!(did = %link.did, track = %song.title, rkey = %rkey, "scrobbled to teal.fm");
                 }
                 Err(e) => {
                     tracing::warn!(did = %link.did, "teal.fm scrobble failed: {e:#}");
@@ -425,4 +436,35 @@ pub fn scrobble_delay(duration_secs: Option<u64>) -> std::time::Duration {
         _ => 30,
     };
     std::time::Duration::from_secs(secs)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn is_valid_tid(s: &str) -> bool {
+        let b = s.as_bytes();
+        b.len() == 13
+            && b"234567abcdefghij".contains(&b[0])
+            && b[1..].iter().all(|c| TID_ALPHABET.contains(c))
+    }
+
+    #[test]
+    fn tid_matches_navidrome_plugin_encoding() {
+        assert_eq!(tid_encode(0, 0), "2222222222222");
+        let a = tid_encode(1_700_000_000_000_000, 1023);
+        let b = tid_encode(1_700_000_001_000_000, 0);
+        assert!(is_valid_tid(&a) && is_valid_tid(&b));
+        assert!(a < b);
+        assert!(is_valid_tid(&tid_encode(u64::MAX, u16::MAX)));
+    }
+
+    #[test]
+    fn play_rkey_is_deterministic_per_second_and_song() {
+        let t1 = chrono::DateTime::from_timestamp(1_703_270_400, 100_000_000).unwrap();
+        let t2 = chrono::DateTime::from_timestamp(1_703_270_400, 900_000_000).unwrap();
+        assert_eq!(play_rkey(t1, "song-abc"), play_rkey(t2, "song-abc"));
+        assert_ne!(play_rkey(t1, "song-abc"), play_rkey(t1, "song-xyz"));
+        assert!(is_valid_tid(&play_rkey(t1, "song-abc")));
+    }
 }
