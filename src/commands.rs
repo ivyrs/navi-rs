@@ -41,6 +41,7 @@ pub fn all() -> Vec<poise::Command<Data, Error>> {
         resume(),
         stop(),
         shuffle(),
+        clear(),
         remove(),
         volume(),
         join(),
@@ -718,6 +719,36 @@ pub async fn shuffle(ctx: Context<'_>) -> CommandResult {
     };
     ctx.say(format!("🔀 Shuffled {upcoming} upcoming songs."))
         .await?;
+    Ok(())
+}
+
+/// Clear upcoming songs from the queue
+#[poise::command(slash_command, guild_only)]
+pub async fn clear(ctx: Context<'_>) -> CommandResult {
+    let guild = guild_id(ctx)?;
+    let call = connected_call(ctx).await?;
+    let removed = {
+        let handler = call.lock().await;
+        handler.queue().modify_queue(|queue| {
+            if queue.len() <= 1 {
+                return Vec::new();
+            }
+            queue.split_off(1).into_iter().collect()
+        })
+    };
+    let count = removed.len();
+    for track in removed {
+        let _ = track.handle().stop();
+    }
+    if count > 0 {
+        ctx.data().guilds.notify(guild);
+    }
+    let message = match count {
+        0 => "The queue has no upcoming songs to clear.".to_owned(),
+        1 => "🧹 Cleared 1 upcoming song.".to_owned(),
+        n => format!("🧹 Cleared {n} upcoming songs."),
+    };
+    ctx.say(message).await?;
     Ok(())
 }
 

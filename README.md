@@ -20,6 +20,7 @@ The bot talks to Navidrome through the Subsonic API, so it should also work with
 | `/skip [count]`, `/pause`, `/resume` | Playback controls. |
 | `/stop` | Stop and clear the queue. |
 | `/shuffle` | Shuffle the upcoming songs. |
+| `/clear` | Clear upcoming songs from the queue without stopping playback. |
 | `/remove <position>` | Remove a song from the queue. |
 | `/volume [percent]` | Show or set the volume (0 to 200). |
 | `/join`, `/leave` | Join your voice channel, or leave and clear the queue. |
