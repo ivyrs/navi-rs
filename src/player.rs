@@ -677,7 +677,9 @@ impl EventHandler for Announce {
             let song = song_of(handle);
             let played_at = chrono::Utc::now();
 
-            // Update teal.fm listening status and schedule scrobble after 30s / 50%.
+            // Update now-playing status and schedule scrobble after 30s / 50%.
+            // Listeners with an enabled Navidrome link scrobble through Navidrome
+            // (so its Teal plugin forwards them without double-scrobbling).
             let bot_vc = n.cache.guild(n.guild).and_then(|g| {
                 g.voice_states
                     .get(&n.cache.current_user().id)
@@ -691,14 +693,35 @@ impl EventHandler for Announce {
                     n.teal.skip_deafened,
                 );
                 let teal = n.teal.clone();
+                let subsonic = n.subsonic.clone();
                 let status_song = (*song).clone();
                 let status_listeners = listeners.clone();
                 tokio::spawn(async move {
-                    teal.update_status_for_listeners(&status_listeners, &status_song)
+                    let nd_links = teal
+                        .db
+                        .enabled_navidrome_links_for_users(&status_listeners)
+                        .unwrap_or_default();
+                    let nd_user_ids: std::collections::HashSet<u64> =
+                        nd_links.iter().map(|l| l.discord_user_id).collect();
+                    for link in &nd_links {
+                        let client = subsonic.with_api_key(&link.api_key);
+                        if let Err(e) = client.scrobble(&status_song.id, false, None).await {
+                            tracing::warn!(
+                                discord_user_id = link.discord_user_id,
+                                "Navidrome now-playing update failed: {e:#}"
+                            );
+                        }
+                    }
+                    let direct_teal_listeners: Vec<u64> = status_listeners
+                        .into_iter()
+                        .filter(|uid| !nd_user_ids.contains(uid))
+                        .collect();
+                    teal.update_status_for_listeners(&direct_teal_listeners, &status_song)
                         .await;
                 });
 
                 let teal = n.teal.clone();
+                let subsonic = n.subsonic.clone();
                 let cache = n.cache.clone();
                 let scrobble_song = (*song).clone();
                 let guild_id = n.guild;
@@ -707,7 +730,39 @@ impl EventHandler for Announce {
                     tokio::time::sleep(delay).await;
                     let listeners =
                         teal::vc_listener_ids(&cache, guild_id, vc_id, teal.skip_deafened);
-                    teal.scrobble_for_listeners(&listeners, &scrobble_song, played_at)
+                    let nd_links = teal
+                        .db
+                        .enabled_navidrome_links_for_users(&listeners)
+                        .unwrap_or_default();
+                    let nd_user_ids: std::collections::HashSet<u64> =
+                        nd_links.iter().map(|l| l.discord_user_id).collect();
+                    let played_ms = played_at.timestamp_millis();
+                    for link in &nd_links {
+                        let client = subsonic.with_api_key(&link.api_key);
+                        match client
+                            .scrobble(&scrobble_song.id, true, Some(played_ms))
+                            .await
+                        {
+                            Ok(()) => {
+                                tracing::info!(
+                                    discord_user_id = link.discord_user_id,
+                                    track = %scrobble_song.title,
+                                    "scrobbled to Navidrome"
+                                );
+                            }
+                            Err(e) => {
+                                tracing::warn!(
+                                    discord_user_id = link.discord_user_id,
+                                    "Navidrome scrobble failed: {e:#}"
+                                );
+                            }
+                        }
+                    }
+                    let direct_teal_listeners: Vec<u64> = listeners
+                        .into_iter()
+                        .filter(|uid| !nd_user_ids.contains(uid))
+                        .collect();
+                    teal.scrobble_for_listeners(&direct_teal_listeners, &scrobble_song, played_at)
                         .await;
                 });
                 n.guilds.set_scrobble_task(n.guild, task.abort_handle());

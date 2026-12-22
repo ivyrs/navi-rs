@@ -45,6 +45,13 @@ pub struct TealLink {
     pub enabled: bool,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NavidromeLink {
+    pub discord_user_id: u64,
+    pub api_key: String,
+    pub enabled: bool,
+}
+
 #[derive(Clone)]
 pub struct SqliteStore {
     conn: Arc<Mutex<Connection>>,
@@ -85,6 +92,12 @@ impl SqliteStore {
                 guild_id INTEGER PRIMARY KEY,
                 data TEXT NOT NULL,
                 updated_at INTEGER NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS navidrome_links (
+                discord_user_id INTEGER PRIMARY KEY,
+                api_key TEXT NOT NULL,
+                enabled INTEGER NOT NULL DEFAULT 1,
+                linked_at INTEGER NOT NULL
             );
             ",
         )?;
@@ -218,6 +231,76 @@ impl SqliteStore {
         let mut links = Vec::new();
         for &uid in user_ids {
             if let Some(link) = self.get_teal_link(uid)?
+                && link.enabled
+            {
+                links.push(link);
+            }
+        }
+        Ok(links)
+    }
+
+    pub fn upsert_navidrome_link(&self, discord_user_id: u64, api_key: &str) -> Result<()> {
+        let now = chrono::Utc::now().timestamp();
+        self.with_conn(|c| {
+            c.execute(
+                "
+                INSERT INTO navidrome_links (discord_user_id, api_key, enabled, linked_at)
+                VALUES (?1, ?2, 1, ?3)
+                ON CONFLICT(discord_user_id) DO UPDATE SET
+                    api_key = excluded.api_key,
+                    enabled = 1,
+                    linked_at = excluded.linked_at
+                ",
+                params![discord_user_id as i64, api_key, now],
+            )
+        })?;
+        Ok(())
+    }
+
+    pub fn get_navidrome_link(&self, discord_user_id: u64) -> Result<Option<NavidromeLink>> {
+        self.with_conn(|c| {
+            c.query_row(
+                "SELECT discord_user_id, api_key, enabled FROM navidrome_links WHERE discord_user_id = ?1",
+                [discord_user_id as i64],
+                |r| {
+                    Ok(NavidromeLink {
+                        discord_user_id: r.get::<_, i64>(0)? as u64,
+                        api_key: r.get(1)?,
+                        enabled: r.get::<_, i64>(2)? != 0,
+                    })
+                },
+            )
+            .optional()
+        })
+    }
+
+    pub fn set_navidrome_enabled(&self, discord_user_id: u64, enabled: bool) -> Result<bool> {
+        let rows = self.with_conn(|c| {
+            c.execute(
+                "UPDATE navidrome_links SET enabled = ?2 WHERE discord_user_id = ?1",
+                params![discord_user_id as i64, i64::from(enabled)],
+            )
+        })?;
+        Ok(rows > 0)
+    }
+
+    pub fn delete_navidrome_link(&self, discord_user_id: u64) -> Result<Option<NavidromeLink>> {
+        let existing = self.get_navidrome_link(discord_user_id)?;
+        if existing.is_some() {
+            self.with_conn(|c| {
+                c.execute(
+                    "DELETE FROM navidrome_links WHERE discord_user_id = ?1",
+                    [discord_user_id as i64],
+                )
+            })?;
+        }
+        Ok(existing)
+    }
+
+    pub fn enabled_navidrome_links_for_users(&self, user_ids: &[u64]) -> Result<Vec<NavidromeLink>> {
+        let mut links = Vec::new();
+        for &uid in user_ids {
+            if let Some(link) = self.get_navidrome_link(uid)?
                 && link.enabled
             {
                 links.push(link);
@@ -478,5 +561,24 @@ mod tests {
             })
             .unwrap();
         assert!(store.load_all_guild_queues().unwrap().is_empty());
+    }
+
+    #[test]
+    fn navidrome_link_crud_and_filter() {
+        let store = SqliteStore::open(Path::new(":memory:")).unwrap();
+        assert!(store.get_navidrome_link(42).unwrap().is_none());
+
+        store.upsert_navidrome_link(42, "nds_secret123").unwrap();
+        let link = store.get_navidrome_link(42).unwrap().unwrap();
+        assert_eq!(link.api_key, "nds_secret123");
+        assert!(link.enabled);
+
+        assert_eq!(store.enabled_navidrome_links_for_users(&[42, 99]).unwrap().len(), 1);
+        assert!(store.set_navidrome_enabled(42, false).unwrap());
+        assert!(store.enabled_navidrome_links_for_users(&[42]).unwrap().is_empty());
+
+        let removed = store.delete_navidrome_link(42).unwrap();
+        assert!(removed.is_some());
+        assert!(store.get_navidrome_link(42).unwrap().is_none());
     }
 }

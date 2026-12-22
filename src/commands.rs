@@ -46,6 +46,7 @@ pub fn all() -> Vec<poise::Command<Data, Error>> {
         join(),
         leave(),
         tealfm(),
+        navidrome(),
     ]
 }
 
@@ -866,6 +867,121 @@ pub async fn tealfm_unlink(ctx: Context<'_>) -> CommandResult {
         ctx.say("Unlinked your teal.fm / ATProto account.").await?;
     } else {
         ctx.say("You don't have a linked teal.fm account.").await?;
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Per-user Navidrome scrobbling
+
+/// Link or manage your personal Navidrome account for scrobbling
+#[poise::command(
+    slash_command,
+    subcommands(
+        "navidrome_link",
+        "navidrome_status",
+        "navidrome_toggle",
+        "navidrome_unlink"
+    ),
+    subcommand_required
+)]
+pub async fn navidrome(_ctx: Context<'_>) -> CommandResult {
+    Ok(())
+}
+
+/// Masks an API key for display (e.g. `nds_1THi…IY31`).
+fn mask_api_key(key: &str) -> String {
+    let chars: Vec<char> = key.chars().collect();
+    if chars.len() <= 10 {
+        return "***".to_owned();
+    }
+    let head: String = chars[..8].iter().collect();
+    let tail: String = chars[chars.len() - 4..].iter().collect();
+    format!("{head}…{tail}")
+}
+
+/// Link your Navidrome API key so bot plays scrobble to your library (and Teal plugin)
+#[poise::command(slash_command, rename = "link", ephemeral)]
+pub async fn navidrome_link(
+    ctx: Context<'_>,
+    #[description = "Your Navidrome API key (e.g. nds_...)"] api_key: String,
+) -> CommandResult {
+    ctx.defer_ephemeral().await?;
+    let api_key = api_key.trim();
+    if api_key.is_empty() {
+        bail!("API key cannot be empty.");
+    }
+    ctx.data()
+        .subsonic
+        .with_api_key(api_key)
+        .ping()
+        .await
+        .context("Couldn't authenticate to Navidrome with that API key")?;
+    ctx.data()
+        .teal
+        .db
+        .upsert_navidrome_link(ctx.author().id.get(), api_key)?;
+    ctx.say(format!(
+        "Linked Navidrome API key `{}`. Tracks played while you're in voice chat will scrobble to Navidrome directly (skipping direct teal.fm scrobbling to avoid duplicates).",
+        mask_api_key(api_key)
+    ))
+    .await?;
+    Ok(())
+}
+
+/// Check your Navidrome link and scrobbling status
+#[poise::command(slash_command, rename = "status", ephemeral)]
+pub async fn navidrome_status(ctx: Context<'_>) -> CommandResult {
+    let link = ctx
+        .data()
+        .teal
+        .db
+        .get_navidrome_link(ctx.author().id.get())?;
+    let msg = match link {
+        Some(l) => format!(
+            "Linked with API key `{}` — scrobbling is **{}**.",
+            mask_api_key(&l.api_key),
+            if l.enabled { "enabled" } else { "paused" }
+        ),
+        None => {
+            "Not linked yet. Use `/navidrome link <api_key>` to connect your Navidrome account."
+                .to_owned()
+        }
+    };
+    ctx.say(msg).await?;
+    Ok(())
+}
+
+/// Enable or pause Navidrome scrobbling without unlinking
+#[poise::command(slash_command, rename = "toggle", ephemeral)]
+pub async fn navidrome_toggle(ctx: Context<'_>) -> CommandResult {
+    let uid = ctx.author().id.get();
+    let Some(link) = ctx.data().teal.db.get_navidrome_link(uid)? else {
+        bail!("Not linked yet. Use `/navidrome link <api_key>` first.");
+    };
+    let next = !link.enabled;
+    ctx.data().teal.db.set_navidrome_enabled(uid, next)?;
+    ctx.say(format!(
+        "Navidrome scrobbling is now **{}**.",
+        if next { "enabled" } else { "paused" }
+    ))
+    .await?;
+    Ok(())
+}
+
+/// Unlink your Navidrome account
+#[poise::command(slash_command, rename = "unlink", ephemeral)]
+pub async fn navidrome_unlink(ctx: Context<'_>) -> CommandResult {
+    if ctx
+        .data()
+        .teal
+        .db
+        .delete_navidrome_link(ctx.author().id.get())?
+        .is_some()
+    {
+        ctx.say("Unlinked your Navidrome account.").await?;
+    } else {
+        ctx.say("You don't have a linked Navidrome account.").await?;
     }
     Ok(())
 }

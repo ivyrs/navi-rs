@@ -144,20 +144,32 @@ pub struct StreamOptions {
 }
 
 #[derive(Clone)]
+enum SubsonicAuth {
+    Password { user: String, password: String },
+    ApiKey { api_key: String },
+}
+
+#[derive(Clone)]
 pub struct Subsonic {
     http: reqwest::Client,
     rest: Url,
-    user: String,
-    password: String,
+    auth: SubsonicAuth,
     stream: StreamOptions,
 }
 
 impl fmt::Debug for Subsonic {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("Subsonic")
-            .field("rest", &self.rest.as_str())
-            .field("user", &self.user)
-            .finish_non_exhaustive()
+        let mut s = f.debug_struct("Subsonic");
+        s.field("rest", &self.rest.as_str());
+        match &self.auth {
+            SubsonicAuth::Password { user, .. } => {
+                s.field("user", user);
+            }
+            SubsonicAuth::ApiKey { .. } => {
+                s.field("auth", &"apiKey");
+            }
+        }
+        s.finish_non_exhaustive()
     }
 }
 
@@ -228,30 +240,40 @@ impl Subsonic {
         Ok(Self {
             http,
             rest: rest_base(server)?,
-            user: user.into(),
-            password: password.into(),
+            auth: SubsonicAuth::Password {
+                user: user.into(),
+                password: password.into(),
+            },
             stream,
         })
     }
 
     /// Builds an authenticated URL for `endpoint` with extra query `params`.
     ///
-    /// The URL carries a login token, so never show it to Discord users.
+    /// The URL carries a login token or API key, so never show it to Discord users.
     pub fn url(&self, endpoint: &str, params: &[(&str, &str)]) -> Url {
         let mut url = self
             .rest
             .join(endpoint)
             .expect("endpoint names are valid relative URLs");
-        let salt = Alphanumeric.sample_string(&mut rand::rng(), 16);
-        let token = auth_token(&self.password, &salt);
-        url.query_pairs_mut()
-            .append_pair("u", &self.user)
-            .append_pair("t", &token)
-            .append_pair("s", &salt)
-            .append_pair("v", API_VERSION)
+        let mut q = url.query_pairs_mut();
+        match &self.auth {
+            SubsonicAuth::Password { user, password } => {
+                let salt = Alphanumeric.sample_string(&mut rand::rng(), 16);
+                let token = auth_token(password, &salt);
+                q.append_pair("u", user)
+                    .append_pair("t", &token)
+                    .append_pair("s", &salt);
+            }
+            SubsonicAuth::ApiKey { api_key } => {
+                q.append_pair("apiKey", api_key);
+            }
+        }
+        q.append_pair("v", API_VERSION)
             .append_pair("c", CLIENT_NAME)
             .append_pair("f", "json")
             .extend_pairs(params);
+        drop(q);
         url
     }
 
@@ -281,9 +303,34 @@ impl Subsonic {
         parse_response(body, key)
     }
 
+    /// Returns a client pointing at the same server authenticated with an OpenSubsonic API key.
+    pub fn with_api_key(&self, api_key: impl Into<String>) -> Self {
+        Self {
+            http: self.http.clone(),
+            rest: self.rest.clone(),
+            auth: SubsonicAuth::ApiKey {
+                api_key: api_key.into(),
+            },
+            stream: self.stream.clone(),
+        }
+    }
+
     /// Checks the server is reachable and the credentials work.
     pub async fn ping(&self) -> Result<()> {
         self.call::<Value>("ping", "ping", &[]).await.map(drop)
+    }
+
+    /// Reports playback (`submission = false`) or a completed scrobble (`submission = true`).
+    pub async fn scrobble(&self, id: &str, submission: bool, time_ms: Option<i64>) -> Result<()> {
+        let submission = if submission { "true" } else { "false" };
+        let time_str = time_ms.map(|t| t.to_string());
+        let mut params = vec![("id", id), ("submission", submission)];
+        if let Some(time) = &time_str {
+            params.push(("time", time.as_str()));
+        }
+        self.call::<Value>("scrobble", "scrobble", &params)
+            .await
+            .map(drop)
     }
 
     pub async fn search(
@@ -477,6 +524,19 @@ mod tests {
         assert_eq!(q["t"], auth_token("hunter2", &q["s"]));
         assert_eq!(q["s"].len(), 16);
         assert!(!url.as_str().contains("hunter2"));
+    }
+
+    #[test]
+    fn api_key_urls_omit_password_params() {
+        let url = client().with_api_key("nds_testkey123").url("scrobble", &[("id", "s1"), ("submission", "true")]);
+        assert_eq!(url.path(), "/rest/scrobble");
+        let q: std::collections::HashMap<_, _> = url.query_pairs().into_owned().collect();
+        assert_eq!(q["apiKey"], "nds_testkey123");
+        assert_eq!(q["id"], "s1");
+        assert_eq!(q["submission"], "true");
+        assert!(!q.contains_key("u"));
+        assert!(!q.contains_key("t"));
+        assert!(!q.contains_key("s"));
     }
 
     #[test]
