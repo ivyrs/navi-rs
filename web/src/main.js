@@ -423,6 +423,21 @@ function renderSearchResults(res, rawQuery) {
   const q = rawQuery.trim().toLowerCase();
 
   let entries = [
+    ...(res.playlist || []).map((item) => ({
+      kind: "playlist",
+      label: "Playlist",
+      title: item.name,
+      sub: [
+        item.owner,
+        item.songCount != null ? `${item.songCount} songs` : "",
+        fmtDuration(item.duration),
+      ]
+        .filter(Boolean)
+        .join(" • "),
+      cover: item.coverArt,
+      score: scoreMatch(item.name, q) * 10 + 4,
+      id: item.id,
+    })),
     ...(res.artist || []).map((item) => ({
       kind: "artist",
       label: "Artist",
@@ -519,6 +534,12 @@ async function runSearch(raw) {
   const q = raw.trim();
   if (searchAbort) searchAbort.abort();
   if (!q) {
+    if (state.searchFilter === "playlist") {
+      await loadPlaylists();
+      return;
+    }
+    state.lastSearch = null;
+    state.lastQuery = "";
     els.searchResults.innerHTML = '<p class="empty">Type to search your Navidrome library.</p>';
     return;
   }
@@ -529,6 +550,20 @@ async function runSearch(raw) {
       signal: searchAbort.signal,
     });
     renderSearchResults(res, q);
+  } catch (err) {
+    if (err.name !== "AbortError") showError(err.message);
+  }
+}
+
+async function loadPlaylists() {
+  if (searchAbort) searchAbort.abort();
+  searchAbort = new AbortController();
+  showError(null);
+  try {
+    const playlists = await api("/api/playlists", {
+      signal: searchAbort.signal,
+    });
+    renderSearchResults({ playlist: playlists }, "");
   } catch (err) {
     if (err.name !== "AbortError") showError(err.message);
   }
@@ -552,7 +587,14 @@ els.searchFilters.addEventListener("click", (e) => {
   els.searchFilters.querySelectorAll(".filter-pill").forEach((el) => {
     el.classList.toggle("active", el === pill);
   });
-  if (state.lastSearch) {
+  const q = els.searchInput.value.trim();
+  if (!q && state.searchFilter === "playlist") {
+    loadPlaylists();
+  } else if (!q) {
+    state.lastSearch = null;
+    state.lastQuery = "";
+    els.searchResults.innerHTML = '<p class="empty">Type to search your Navidrome library.</p>';
+  } else if (state.lastSearch) {
     renderSearchResults(state.lastSearch, state.lastQuery);
   }
 });

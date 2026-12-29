@@ -93,6 +93,7 @@ pub struct Playlist {
     pub owner: Option<String>,
     pub song_count: Option<u32>,
     pub duration: Option<u64>,
+    pub cover_art: Option<String>,
     #[serde(default)]
     pub entry: Vec<Song>,
 }
@@ -457,6 +458,78 @@ impl Subsonic {
     }
 }
 
+/// Filters playlists by case-insensitive substring match on the name.
+pub fn matching_playlists(playlists: Vec<Playlist>, partial: &str) -> Vec<Playlist> {
+    let needle = partial.trim().to_lowercase();
+    if needle.is_empty() {
+        return playlists;
+    }
+    playlists
+        .into_iter()
+        .filter(|p| p.name.to_lowercase().contains(&needle))
+        .collect()
+}
+
+/// Fetches playlists visible to `user` (if linked) merged with those visible to `bot`,
+/// deduplicated by playlist ID. Falls back to `bot` if the user's request fails.
+pub async fn playlists_for_user(user: Option<&Subsonic>, bot: &Subsonic) -> Result<Vec<Playlist>> {
+    let Some(user) = user else {
+        return bot.playlists().await;
+    };
+
+    let mut seen = std::collections::HashSet::new();
+    let mut merged = Vec::new();
+    let mut user_ok = false;
+
+    match user.playlists().await {
+        Ok(list) => {
+            user_ok = true;
+            for p in list {
+                if seen.insert(p.id.clone()) {
+                    merged.push(p);
+                }
+            }
+        }
+        Err(e) => {
+            tracing::warn!("user playlists fetch failed, falling back to bot: {e:#}");
+        }
+    }
+
+    match bot.playlists().await {
+        Ok(list) => {
+            for p in list {
+                if seen.insert(p.id.clone()) {
+                    merged.push(p);
+                }
+            }
+        }
+        Err(e) if !user_ok => return Err(e),
+        Err(e) => {
+            tracing::warn!("bot playlists fetch failed, using user playlists only: {e:#}");
+        }
+    }
+
+    Ok(merged)
+}
+
+/// Fetches a playlist by ID using `user`'s credentials first (for private user playlists),
+/// falling back to `bot` if not found or inaccessible to the user.
+pub async fn playlist_for_user(
+    id: &str,
+    user: Option<&Subsonic>,
+    bot: &Subsonic,
+) -> Result<Playlist> {
+    if let Some(user) = user {
+        match user.playlist(id).await {
+            Ok(playlist) => return Ok(playlist),
+            Err(e) => {
+                tracing::debug!("user playlist fetch for `{id}` failed, trying bot: {e:#}");
+            }
+        }
+    }
+    bot.playlist(id).await
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -596,5 +669,29 @@ mod tests {
     #[test]
     fn garbage_is_an_error() {
         assert!(parse_response::<Value>(json!({"nope": 1}), "ping").is_err());
+    }
+
+    #[test]
+    fn matching_playlists_is_case_insensitive_substring() {
+        let mk = |id: &str, name: &str| Playlist {
+            id: id.into(),
+            name: name.into(),
+            owner: None,
+            song_count: None,
+            duration: None,
+            cover_art: None,
+            entry: Vec::new(),
+        };
+        let all = vec![
+            mk("1", "Late Night Jazz"),
+            mk("2", "Jazz Classics"),
+            mk("3", "Road Trip"),
+        ];
+        let matched: Vec<_> = matching_playlists(all.clone(), "jazz")
+            .into_iter()
+            .map(|p| p.id)
+            .collect();
+        assert_eq!(matched, vec!["1", "2"]);
+        assert_eq!(matching_playlists(all, "  ").len(), 3);
     }
 }

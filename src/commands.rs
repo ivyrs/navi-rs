@@ -20,7 +20,7 @@ use crate::{
         choice_value, duration, escape, parse_choice, progress_bar, song_label, song_line, truncate,
     },
     player::{self, EMBED_COLOUR, song_of},
-    subsonic::{Album, Artist, Playlist, Song},
+    subsonic::{Album, Artist, Song, Subsonic, matching_playlists, playlist_for_user, playlists_for_user},
 };
 
 type CommandResult = Result<(), Error>;
@@ -211,24 +211,31 @@ async fn artist_choices(ctx: Context<'_>, partial: &str) -> Vec<AutocompleteChoi
     }
 }
 
-fn matching_playlists(playlists: Vec<Playlist>, partial: &str) -> Vec<Playlist> {
-    let needle = partial.trim().to_lowercase();
-    playlists
-        .into_iter()
-        .filter(|p| p.name.to_lowercase().contains(&needle))
-        .collect()
+fn user_subsonic(ctx: Context<'_>) -> Option<Subsonic> {
+    let uid = ctx.author().id.get();
+    match ctx.data().teal.db.get_navidrome_link(uid) {
+        Ok(Some(link)) => Some(ctx.data().subsonic.with_api_key(link.api_key)),
+        Ok(None) => None,
+        Err(e) => {
+            tracing::warn!(user_id = uid, "failed to look up Navidrome link: {e:#}");
+            None
+        }
+    }
 }
 
 async fn playlist_choices(ctx: Context<'_>, partial: &str) -> Vec<AutocompleteChoice> {
     if parse_choice(partial).is_some() {
         return Vec::new();
     }
-    match ctx.data().subsonic.playlists().await {
+    let user_client = user_subsonic(ctx);
+    match playlists_for_user(user_client.as_ref(), &ctx.data().subsonic).await {
         Ok(all) => first_choices(
             matching_playlists(all, partial),
-            |p| match p.song_count {
-                Some(n) => format!("{} ({n} songs)", p.name),
-                None => p.name.clone(),
+            |p| match (&p.owner, p.song_count) {
+                (Some(owner), Some(n)) => format!("{} — {owner} ({n} songs)", p.name),
+                (Some(owner), None) => format!("{} — {owner}", p.name),
+                (None, Some(n)) => format!("{} ({n} songs)", p.name),
+                (None, None) => p.name.clone(),
             },
             |p| &p.id,
         ),
@@ -361,17 +368,21 @@ pub async fn playlist(
 ) -> CommandResult {
     ctx.defer().await?;
     let subsonic = &ctx.data().subsonic;
+    let user_client = user_subsonic(ctx);
     let id = match parse_choice(&playlist) {
         Some(id) => id.to_owned(),
         None => {
-            matching_playlists(subsonic.playlists().await?, &playlist)
-                .into_iter()
-                .next()
-                .ok_or_else(|| anyhow!("No playlists match `{}`.", truncate(&playlist, 100)))?
-                .id
+            matching_playlists(
+                playlists_for_user(user_client.as_ref(), subsonic).await?,
+                &playlist,
+            )
+            .into_iter()
+            .next()
+            .ok_or_else(|| anyhow!("No playlists match `{}`.", truncate(&playlist, 100)))?
+            .id
         }
     };
-    let mut playlist = subsonic.playlist(&id).await?;
+    let mut playlist = playlist_for_user(&id, user_client.as_ref(), subsonic).await?;
     if shuffle.unwrap_or(false) {
         playlist.entry.shuffle(&mut rand::rng());
     }

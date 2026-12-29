@@ -26,7 +26,7 @@ use tower_http::services::{ServeDir, ServeFile};
 use crate::{
     GuildStates, Subsonic, TealClient,
     player::{self, song_of},
-    subsonic::{SearchResult, Song},
+    subsonic::{Album, Artist, Playlist, Song, matching_playlists, playlist_for_user, playlists_for_user},
 };
 
 #[derive(Clone)]
@@ -228,6 +228,7 @@ pub fn router(state: WebState) -> Router {
         .route("/auth/discord/callback", get(discord_callback))
         .route("/auth/logout", post(logout))
         .route("/api/search", get(search))
+        .route("/api/playlists", get(get_playlists))
         .route("/api/cover/{id}", get(cover))
         .route("/api/queue", get(get_queue))
         .route("/api/ws", get(ws_handler))
@@ -563,26 +564,69 @@ async fn get_me(
     })
 }
 
+fn user_subsonic(state: &WebState, user_id: u64) -> Option<Subsonic> {
+    match state.teal.db.get_navidrome_link(user_id) {
+        Ok(Some(link)) => Some(state.subsonic.with_api_key(link.api_key)),
+        Ok(None) => None,
+        Err(e) => {
+            tracing::warn!(user_id, "failed to look up Navidrome link: {e:#}");
+            None
+        }
+    }
+}
+
 #[derive(Deserialize)]
 struct SearchQuery {
     q: String,
 }
 
+#[derive(Serialize, Default)]
+struct WebSearchResponse {
+    artist: Vec<Artist>,
+    album: Vec<Album>,
+    song: Vec<Song>,
+    playlist: Vec<Playlist>,
+}
+
 async fn search(
-    _: AuthUser,
+    AuthUser(session): AuthUser,
     State(state): State<WebState>,
     Query(query): Query<SearchQuery>,
-) -> Result<Json<SearchResult>, ApiError> {
+) -> Result<Json<WebSearchResponse>, ApiError> {
     let q = query.q.trim();
     if q.is_empty() {
-        return Ok(Json(SearchResult::default()));
+        return Ok(Json(WebSearchResponse::default()));
     }
+    let user_client = user_subsonic(&state, session.user_id);
     let result = state
         .subsonic
         .search(q, 15, 10, 5)
         .await
         .map_err(ApiError::internal)?;
-    Ok(Json(result))
+    let playlist = match playlists_for_user(user_client.as_ref(), &state.subsonic).await {
+        Ok(all) => matching_playlists(all, q),
+        Err(e) => {
+            tracing::warn!("web search playlist lookup failed: {e:#}");
+            Vec::new()
+        }
+    };
+    Ok(Json(WebSearchResponse {
+        artist: result.artist,
+        album: result.album,
+        song: result.song,
+        playlist,
+    }))
+}
+
+async fn get_playlists(
+    AuthUser(session): AuthUser,
+    State(state): State<WebState>,
+) -> Result<Json<Vec<Playlist>>, ApiError> {
+    let user_client = user_subsonic(&state, session.user_id);
+    let playlists = playlists_for_user(user_client.as_ref(), &state.subsonic)
+        .await
+        .map_err(ApiError::internal)?;
+    Ok(Json(playlists))
 }
 
 async fn cover(
@@ -808,6 +852,7 @@ enum EnqueueKind {
     Song,
     Album,
     Artist,
+    Playlist,
 }
 
 #[derive(Deserialize)]
@@ -820,7 +865,7 @@ struct EnqueueRequest {
 }
 
 async fn enqueue(
-    _: AuthUser,
+    AuthUser(session): AuthUser,
     State(state): State<WebState>,
     Json(body): Json<EnqueueRequest>,
 ) -> Result<Json<QueueResponse>, ApiError> {
@@ -841,6 +886,13 @@ async fn enqueue(
             .await
             .map_err(ApiError::internal)?
             .1,
+        EnqueueKind::Playlist => {
+            let user_client = user_subsonic(&state, session.user_id);
+            playlist_for_user(&body.id, user_client.as_ref(), &state.subsonic)
+                .await
+                .map_err(ApiError::internal)?
+                .entry
+        }
     };
 
     if songs.is_empty() {
