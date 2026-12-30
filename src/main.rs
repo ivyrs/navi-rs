@@ -72,10 +72,42 @@ async fn main() -> anyhow::Result<()> {
             Box::pin(async move {
                 let _ = app_id_setup.set(ready.application.id.get());
                 let commands = &framework.options().commands;
+                let mut cleared_guilds = 0usize;
+                for unavailable in &ready.guilds {
+                    if guild_id == Some(unavailable.id) {
+                        continue;
+                    }
+                    match unavailable.id.set_commands(ctx, Vec::new()).await {
+                        Ok(_) => cleared_guilds += 1,
+                        Err(e) => tracing::warn!(
+                            guild = %unavailable.id,
+                            "failed to clear guild commands: {e}"
+                        ),
+                    }
+                }
+                if cleared_guilds > 0 {
+                    tracing::info!("cleared local commands in {cleared_guilds} guild(s)");
+                }
                 let reg_result = match guild_id {
-                    Some(guild) => poise::builtins::register_in_guild(ctx, commands, guild)
-                        .await
-                        .map(|()| format!("registered {} commands in guild {guild}", commands.len())),
+                    Some(guild) => {
+                        match register_globally_preserving_entry_point(ctx, &[]).await {
+                            Ok(preserved) => {
+                                if preserved > 0 {
+                                    tracing::info!(
+                                        "cleared global commands (preserved {preserved} entry point command(s))"
+                                    );
+                                } else {
+                                    tracing::info!("cleared global commands");
+                                }
+                            }
+                            Err(e) => tracing::warn!("failed to clear global commands: {e}"),
+                        }
+                        poise::builtins::register_in_guild(ctx, commands, guild)
+                            .await
+                            .map(|()| {
+                                format!("registered {} commands in guild {guild}", commands.len())
+                            })
+                    }
                     None => register_globally_preserving_entry_point(ctx, commands)
                         .await
                         .map(|preserved| {
